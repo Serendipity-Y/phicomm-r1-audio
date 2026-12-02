@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>斐讯 R1 延迟测试</title>
+<style>
+  :root { color-scheme: dark; font: 18px/1.55 system-ui, sans-serif; }
+  body { background: #14171b; color: #eef2f5; margin: 0; }
+  main { display: grid; gap: 1.25rem; max-width: 760px; margin: 2rem auto; padding: 0 1rem; }
+  h1, p { margin: 0; }
+  #marker { aspect-ratio: 2.4; background: #050608; border: 1px solid #56606b; border-radius: 10px; }
+  #marker[data-active="true"] { background: #fff; }
+  button { justify-self: start; font: inherit; color: #081614; background: #abedd7; padding: .5rem 1.15rem; border: 0; border-radius: .45rem; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: default; }
+  #status { min-height: 1.55em; color: #bfc9d2; }
+</style>
+</head>
+<body>
+<main>
+  <h1>斐讯 R1 延迟测试</h1>
+  <p>保持电脑声音输出为 Stream To Speaker。把 iPhone 靠近 R1，用普通视频模式以 60 帧/秒录下声音和屏幕闪光，然后点开始。共四次闪光。</p>
+  <div id="marker" aria-hidden="true"></div>
+  <button id="start" type="button">开始测试</button>
+  <p id="status" role="status"></p>
+</main>
+<script>
+  const button = document.querySelector('#start');
+  const marker = document.querySelector('#marker');
+  const status = document.querySelector('#status');
+
+  function scheduleChirp(context, start) {
+    const oscillator = context.createOscillator();
+    const envelope = context.createGain();
+    oscillator.frequency.setValueAtTime(850, start);
+    oscillator.frequency.exponentialRampToValueAtTime(1450, start + 0.08);
+    envelope.gain.setValueAtTime(0, start);
+    envelope.gain.linearRampToValueAtTime(0.13, start + 0.008);
+    envelope.gain.linearRampToValueAtTime(0, start + 0.10);
+    oscillator.connect(envelope).connect(context.destination);
+    oscillator.start(start);
+    oscillator.stop(start + 0.105);
+  }
+
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    status.textContent = '准备播放';
+    let context;
+    try {
+      context = new AudioContext({ latencyHint: 'interactive' });
+      await context.resume();
+      const first = context.currentTime + 1.25;
+      const chirps = Array.from({ length: 4 }, (_, i) => first + 2 * i);
+      chirps.forEach(time => scheduleChirp(context, time));
+      const last = chirps[chirps.length - 1];
+
+      function render(now) {
+        const timestamp = context.getOutputTimestamp?.();
+        const outputTime = timestamp?.performanceTime > 0
+          ? timestamp.contextTime + (now - timestamp.performanceTime) / 1000
+          : context.currentTime;
+        marker.dataset.active = chirps.some(time => outputTime >= time && outputTime < time + 0.12);
+        if (outputTime < last + 0.85) {
+          requestAnimationFrame(render);
+        } else {
+          marker.dataset.active = 'false';
+          status.textContent = '测试结束，可以停止录像。';
+          button.disabled = false;
+          context.close();
+        }
+      }
+      requestAnimationFrame(render);
+    } catch (error) {
+      marker.dataset.active = 'false';
+      status.textContent = '音频测试未启动，请用 Edge 或 Chrome 重新打开本页。';
+      button.disabled = false;
+      if (context && context.state !== 'closed') context.close();
+    }
+  });
+</script>
+</body>
+</html>
+
