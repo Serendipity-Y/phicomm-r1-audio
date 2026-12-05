@@ -100,23 +100,27 @@ Stream To Speaker 0.2.0 在本设备上实测有三类稳定性问题：
 | --- | --- |
 | 存在到 R1 RTSP 端口的已建立 TCP 连接 | 健康，不动作 |
 | 无连接，且 R1 端口**不可达** | 判定接收端故障，通过无线 ADB 拉起（60 秒冷却） |
-| 无连接，端口可达，默认输出**不在** R1 虚拟扬声器 | 用户切到了耳机/本机：**让路，不抢** |
-| 无连接，端口可达，输出在 R1，程序已死 | 重启 Stream |
-| 无连接，端口可达，输出在 R1，程序存活 | 先切换一次输出把它唤醒（最多 2 次），仍无效再重启 |
+| 无连接，端口可达，用户**不在** R1 | **完全静默**：不唤醒、不重启。仅当程序已死才重启，并在启动后把输出恢复为用户原设备 |
+| 无连接，端口可达，用户在 R1，程序已死 | 重启 Stream |
+| 无连接，端口可达，用户在 R1，程序存活 | 先切换一次输出把它唤醒（最多 2 次），仍无效再重启 |
+
+**「用户在 R1」的定义**：Console 与 Multimedia 两个角色都指向 Stream 虚拟端点。这两个角色承载播放音频；Communications 常被通话类软件单独控制，不作为判断依据。
 
 要点：
 
 * **R1 地址与 RTSP 端口不写死**，从程序日志的 `session up … (RTSP)` 行解析，接收端重启换端口也能跟上。
-* **当前输出直接读 Windows**（`set-default-audio.py --get`），不依赖程序日志——程序不记录输出变化时，日志里最后一条记录会过期，旧版因此会在输出其实在 R1 时误判为「用户切了耳机」而永久让路。
-* **智能让路**：接收端正常且你把声音切到耳机时，看门狗停手，耳机正常出声。实测主动切到耳机后观察 47 秒，看门狗零动作、Stream 进程存活、输出保持在耳机。
-* **唤醒机制**：针对上面第 3 类问题，恢复顺序必须是「先启动程序、再切换输出」，反之无效。
+* **当前输出直接读 Windows**（`set-default-audio.py --get-all`），不依赖程序日志——程序不记录输出变化时，日志里最后一条记录会过期，早期版本因此会在输出其实在 R1 时误判为「用户切了耳机」而永久让路。
+* **绝不抢走你正在用的设备**。Stream To Speaker 启动时必定把 Windows 默认输出指向自己的虚拟端点，所以「重启程序」这个动作本身就可能把耳机抢走。看门狗因此只在确认你就在 R1 时才自愈；你用耳机时它保持静默，程序死了才会重启，并且**重启后立刻把 Console 与 Multimedia 恢复为你的设备**。读不到输出状态时同样静默——宁可不自愈也不猜。
+* **唤醒机制**：针对上面第 3 类问题，恢复顺序必须是「先启动程序、再切换输出」，反之无效。唤醒只在用户本来就在 R1 时执行。
 * Stream To Speaker 的安装路径自动探测（默认 Program Files 与 D:\ 盘均会尝试）；Stream 虚拟端点 GUID 按名称自动探测。需要按你的设备改的只有 `$playerArgs` 中的扬声器名称。
 
 ### 实测结果
 
 * 手动杀掉全部进程后约 **12 秒**恢复会话（典型 12~15 秒，最坏约 20 秒）。
-* 模拟 R1 接收端崩溃（`am force-stop com.droidlogic.mediacenter`）后 **16 秒**自动恢复：8 秒检测到端口不可达 → ADB 拉起接收端 → 会话自动重建，音频未回退到耳机，R1 侧流量 125 KB/s。
+* 模拟 R1 接收端崩溃（`am force-stop com.droidlogic.mediacenter`）后 **16 秒**自动恢复，音频未回退到耳机。
 * 切回 R1 虚拟扬声器后 **2 秒**内重建会话。
+* **戴着耳机时程序崩溃**：看门狗重启程序后把输出恢复为耳机，三个角色均未被抢走（从判定到恢复完成约 10 秒）。
+* **戴着耳机且程序正常**：观察 45 秒，看门狗零动作。
 
 ### 部署
 
@@ -137,6 +141,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "<r1
 * **测试音频无声且程序随即消失**：用**单声道或非 44.1 kHz 立体声**的 WAV 触发播放会让 Stream 静默退出（测试音频务必用 44.1 kHz 立体声）。
 * **切换输出设备时程序崩溃并弹「stopped because of an error」**：实测切换默认输出（如插拔耳机）可触发 0xC0000005 / 0xC0000374 崩溃，且其内置守护可能就此「giving up」不再拉起。部署上面的看门狗即可自动恢复；崩溃弹窗可点 Close 关闭。
 * **没动任何设置，声音却「自动切到耳机」，手动切回过一会又变回耳机**：这不是切换问题，而是 R1 接收端崩溃的连锁反应。`com.droidlogic.mediacenter` 在 ART 垃圾回收中发生 native crash（`SIGSEGV in MarkSweep::MarkRootsCheckpoint`，属 Android 5.1 的 GC 缺陷，与隐藏语音包无关）后，Android 对连续崩溃 2 次的 Service 记录 `crashed 2 times, stopping` 并**不再重启它**，RAOP 端口随之永久消失，Stream 的重连全部被拒（`os error 10061`），音频只能回退到物理耳机。手动切回 R1 会立刻再次失败，所以表现为「反复跳回耳机」。看门狗 v3 会探测端口可达性并通过 ADB 拉起接收端（实测 16 秒恢复）。
+* **戴着耳机时声音突然跑到 R1 音响**：若看门狗日志里出现 `restarting stream-to-speaker`，那是它造成的。Stream To Speaker 启动时必定把 Windows 默认输出指向自己的虚拟端点，因此「重启程序」本身就可能抢走耳机；早期版本的看门狗在「程序不在运行」时无条件重启，没有检查你正在用什么设备，也没有在重启后恢复输出。v4 已修复：用户不在 R1 时看门狗完全静默，程序死了才重启并立刻把 Console 与 Multimedia 恢复为你的设备。
 * **接收端崩溃后不会自愈，只能从外部拉起**：`.airplay.AirPlayService` 未导出，shell 直接 `am startservice` 会报 `Requires permission not exported from uid 10009`。可行的方式是 `am start -n com.droidlogic.mediacenter/.MediaCenterActivity`，它会重新绑定 AirPlay/DLNA/daemon 全部服务。看门狗用的就是这条命令。
 * **程序启动后一直卡在 `found ...; connecting`，R1 完全没有声音**：这是 Stream To Speaker 0.2.0 的行为——它只在观察到 Windows 默认输出**发生变化**时才发起 AirPlay 握手。若启动时输出已经是 Stream 虚拟端点，它不会发送 RTSP。解决办法是把输出切到别的设备再切回（`set-default-audio.py --wake`），看门狗在检测到「输出在 R1 却无会话」时会自动执行这一步。
 * **用 COM 设置默认音频设备时报 `E_NOINTERFACE (0x80004002)`**：网上广泛流传的 IPolicyConfig IID `{f8679f50-850a-41cf-bc95-28508e9f9f31}` 是错的，在 Windows 10 22H2 (build 19045) 上必然失败。正确值是 `{f8679f50-850a-41cf-9c72-430f290290c8}`；CLSID `{870af99c-171d-4f9e-af0d-e63df40c2bc9}` 无误（用 IUnknown 查询可验证 CLSID 是否有效）。另外必须先 `CoInitialize`，否则报 `CO_E_NOTINITIALIZED (0x800401F0)`。

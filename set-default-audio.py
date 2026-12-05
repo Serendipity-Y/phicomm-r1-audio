@@ -10,8 +10,10 @@ Sound flyout does when you pick a device.
 Usage:
     python set-default-audio.py                 # set default output to the Stream endpoint
     python set-default-audio.py <guid>          # set default output to a specific endpoint
+    python set-default-audio.py <guid> --roles=0,1   # only change the given roles
     python set-default-audio.py --list          # list render endpoints with GUID + state
     python set-default-audio.py --get           # print the current default output GUID
+    python set-default-audio.py --get-all       # print "role guid" for Console/Multimedia/Communications
     python set-default-audio.py --find=<text>   # print the GUID of a matching ACTIVE endpoint
     python set-default-audio.py --alt           # print another ACTIVE endpoint (for --wake)
     python set-default-audio.py --wake          # toggle output away and back to wake Stream
@@ -254,6 +256,14 @@ def main(argv):
         print(endpoint_guid(get_default_endpoint(role)) or "")
         return 0
 
+    if has("--get-all"):
+        # One "role guid" pair per line, so the caller can tell whether the user
+        # is on R1 for the roles that actually carry playback audio.
+        for role in (E_CONSOLE, E_MULTIMEDIA, E_COMMUNICATIONS):
+            guid = endpoint_guid(get_default_endpoint(role)) or ""
+            print(f"{role} {guid}")
+        return 0
+
     if has("--find"):
         keyword = ""
         for a in args:
@@ -290,7 +300,14 @@ def main(argv):
               f"pass a GUID or set R1_ENDPOINT_GUID")
         return 2
 
-    results = set_default_endpoint(target)
+    roles = (E_CONSOLE, E_MULTIMEDIA, E_COMMUNICATIONS)
+    for a in args:
+        if a.startswith("--roles="):
+            roles = tuple(
+                int(x) for x in a.split("=", 1)[1].split(",") if x.strip()
+            )
+
+    results = set_default_endpoint(target, roles)
     ok = True
     for role, hr in results:
         status = "OK" if hr == 0 else f"FAILED 0x{hr & 0xFFFFFFFF:08X}"
