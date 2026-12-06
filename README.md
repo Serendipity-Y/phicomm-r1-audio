@@ -159,8 +159,8 @@ Stream To Speaker 0.2.0 在本设备上实测有三类稳定性问题：
 * **绝不抢走你正在用的设备**。Stream To Speaker 启动时必定把 Windows 默认输出指向自己的虚拟端点，所以「重启程序」这个动作本身就可能把耳机抢走。看门狗因此只在确认你就在 R1 时才自愈；你用耳机时它保持静默，程序死了才会重启，并且**重启后立刻把 Console 与 Multimedia 恢复为你的设备**（程序一接管输出就恢复，通常不到 1 秒）。读不到输出状态时同样静默——宁可不自愈也不猜。
 * **程序把声音挪走后拉回来**。Stream To Speaker 只在日志里记录它自己改默认输出的动作（`Windows' output is now {…} for [Console, Multimedia]`），你手动切换时这行之前紧跟着 `giving the sound back`。据此可以区分两者：程序连不上 R1 而回退到耳机时，看门狗会记下这件事，等接收端恢复后把输出切回 R1，会话随之重建。为了不抢耳机，这条还有一道保险——看门狗必须先见过你在 R1 上（会话正常或读到输出在 R1）才会拉回；你本来就在耳机上时一律不动。
 * **唤醒机制**：针对上面第 3 类问题，恢复顺序必须是「先启动程序、再切换输出」，反之无效。唤醒只在用户本来就在 R1 时执行，并且只切换 Console 与 Multimedia，不改 Communications。
-* **多机 / 手机礼让（v8）**：准备对 R1 执行唤醒、重启或回退拉回前，先通过限时 ADB 读取 R1 内核 `/proc/net/tcp6`（及 `/proc/net/tcp`）中 RAOP 端口当前 `ESTABLISHED` 的对端 IP。若已被局域网内**另一台电脑或手机**占用，看门狗立刻进入礼让静默（每 15 秒复查一次并在查完主动断开临时 ADB，防止双机互抢无线 `adbd`），等对方断开后再自动恢复守护。
-* **自动高优先级（v8）**：看门狗自动将 `stream-to-speaker.exe` 设为 `High` 进程优先级，配合下面的 Windows DSCP 46 QoS 策略减轻网络/CPU 突发时的音频抖动。
+* **多机 / 手机礼让与主副机隔离（v9）**：支持显式角色参数 `-Role Primary | Secondary`（默认 `Primary`）。`Secondary`（副机）模式下只要本机用户不在 R1 上即彻底静默，绝不开机抢连、不拉起未运行的 Stream、不探测/重启 R1 接收端、不发 ADB。无论主副机，在执行任何影响 R1 的动作（重启程序、唤醒、拉回输出、重启接收端）前均通过带 `PROBE_OK` 哨兵的四态检查（`Occupied / Free / Unknown / Disabled`）：已被局域网内**另一台电脑或手机**占用、或 ADB 查询失败（`Unknown`）时均采取保守礼让，不盲目动手；遇到无线 ADB 缓存 `device offline` 时自动先 `disconnect` 再 `connect` 重试。
+* **自动高优先级（v8/v9）**：看门狗自动将 `stream-to-speaker.exe` 设为 `High` 进程优先级，配合下面的 Windows DSCP 46 QoS 策略减轻网络/CPU 突发时的音频抖动。
 * Stream To Speaker 的安装路径自动探测（默认 Program Files 与 D:\ 盘均会尝试）；Stream 虚拟端点 GUID 按名称自动探测，之后每分钟复查一次（驱动重装后 GUID 会变）。需要按你的设备改的只有 `$playerArgs` 中的扬声器名称和作为回退用的 `$defaultR1Ip`。
 
 ### 实测结果
@@ -181,6 +181,7 @@ Stream To Speaker 0.2.0 在本设备上实测有三类稳定性问题：
 
 ```powershell
 $watchdog = 'D:\Stream To Speaker\scripts\r1-audio-watchdog.ps1'
+# 主力机（单机默认）不加 -Role；如果是局域网第二台副机，在 -File 后面加上 -Role Secondary
 $action   = New-ScheduledTaskAction -Execute 'powershell.exe' `
     -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$watchdog`""
 $trigger  = New-ScheduledTaskTrigger -AtLogOn
@@ -193,25 +194,25 @@ Start-ScheduledTask 'R1 Audio Watchdog'
 
 动作日志在 `%LOCALAPPDATA%\StreamToSpeaker\watchdog.log`。**排查时不要用会持续读取该日志的脚本去盯它**：日志文件被别的进程反复读取期间，看门狗的写入会失败（它会把这些行留在内存里，下一次写日志时补上，但你会晚看到）。直接看文件、或停掉任务再看即可。
 
-看门狗依赖 Python 3（调用 `set-default-audio.py`）与 platform-tools（`adb`，用于接收端恢复）。缺少任一项时看门狗仍会运行，只是对应能力被禁用并写入日志。adb 命令都带时限（R1 断电时 `adb connect` 会阻塞约 20 秒，否则会拖住整个循环）。**脚本含中文注释，请保持 UTF-8 BOM 编码**——PowerShell 5.1 会把无 BOM 的 UTF-8 中文按 GBK 读取，某些字符的字节组合会被误解为 `{}` 或引号，导致解析失败。
+看门狗依赖 Python 3（调用 `set-default-audio.py`）与 platform-tools（`adb`，用于接收端恢复、多机礼让与底灯复活）。缺少任一项时看门狗仍会运行，只是对应能力被禁用并写入日志。adb 命令都带时限（R1 断电时 `adb connect` 会阻塞约 20 秒，否则会拖住整个循环）。**含中文注释的 `.ps1`（`r1-audio-watchdog.ps1`、`r1-voice-control.ps1`）请保持单层 UTF-8 BOM 编码**——PowerShell 5.1 会把无 BOM 的 UTF-8 中文按 GBK 读取，导致解析失败；纯 ASCII 的 `.ps1`（`r1-light-control.ps1`、`r1-takeover.ps1`）有无 BOM 均安全；仓库已配置 `.gitattributes` 锁定 `.sh` 为纯 LF。
 
 ## 多台电脑 / 手机共用 R1（防互抢与一键接管）
 
 当同一局域网有多台 Windows 电脑（或电脑 + 手机）共用一台 R1 时，按以下组合即可彻底杜绝互抢卡顿：
 
-1. **所有电脑部署看门狗 v8**：当 R1 已被局域网内其他 IP 占用时，未持有连接那台电脑的看门狗会自动礼让静默并断开临时 ADB，绝不发起 RTSP `SETUP` 撞车；对方断开后，若主力机仍指向 R1 会自动接回。
-2. **区分主副机 + 开启原生空闲释放**：
-   * 仅主力机启用登录 30 秒自连任务（`Phicomm R1 Audio`）；副机只装看门狗 v8，不设开机抢连。
-   * 两台电脑均在 Stream To Speaker 的 `Settings` 中勾选 **`Switch back to this PC after 30 minutes with nothing playing`**（长时间离开后自动交出 R1，同时避免短暂停歌被频繁踢出）。
-3. **跨机切换用一键接管脚本 [r1-takeover.ps1](r1-takeover.ps1)**：
-   * 从电脑 A 换到电脑 B 时，无需回电脑 A 手动断开，在电脑 B 直接运行：
+1. **所有电脑部署看门狗 v9，并明确区分主副机角色**：
+   * **主力机**：正常注册看门狗（默认 `-Role Primary`）与登录 30 秒自连任务（`Phicomm R1 Audio`）。
+   * **副机**：**不要**注册开机自连任务，并在看门狗计划任务参数末尾加上 **`-Role Secondary`**（副机在用户不在 R1 上时彻底静默，不会开机或崩后抢连，也不会越权动 R1 接收端）。
+   * 两台电脑在 Stream To Speaker 的 `Settings` 中均勾选 **`Switch back to this PC after 30 minutes with nothing playing`**（长时间离开后自动交出 R1，同时避免短暂停歌被频繁踢出）。
+2. **跨机切换用一键接管脚本 [r1-takeover.ps1](r1-takeover.ps1)**：
+   * 从电脑 A 换到电脑 B 时，无需回电脑 A 手动断开，在电脑 B 直接运行（默认一键直接接管；如希望在对方正在播音时先按 Y/N 确认，可加 `-ConfirmTakeover`）：
 
 ```powershell
 # 自动从 Stream 日志识别 R1 地址（首次或日志为空时可加 -Target 192.0.2.20:5555）
 .\r1-takeover.ps1
 ```
 
-   * 若 R1 空闲则直接切到本机建连（~2 秒）；若正被另一台设备占用，脚本会通过 ADB 快速重启 R1 接收端清场（跳过 20 秒冷却期）并立即由本机接管（~4 秒），原电脑的 v8 看门狗检测到新主人 IP 后自动礼让，不会反抢。
+   * 若 R1 空闲则直接切到本机建连（~2 秒）；若正被另一台设备占用，脚本会先醒目提示当前占用 IP，再通过 ADB 快速重启 R1 接收端清场（跳过 20 秒冷却期）并立即由本机接管（~4 秒），原电脑的 v9 看门狗检测到新主人 IP 后自动礼让，不会反抢。
 
 ## 抗流量波动防卡顿优化（QoS + 高优先级）
 
@@ -235,7 +236,7 @@ New-NetQosPolicy -Name 'Phicomm R1 Audio Stream To Speaker' `
 ```
 
 * 撤销命令：`Remove-NetQosPolicy -Name 'Phicomm R1 Audio Stream To Speaker' -Confirm:$false`
-* 搭配看门狗 v8 内置的 `High` 进程优先级，以及路由器保持 **WMM 开启**、2.4 GHz 频宽设为 **20 MHz**，可让音频包在大流量突发时直接插队发出。
+* 搭配看门狗 v9 内置的 `High` 进程优先级，以及路由器保持 **WMM 开启**、2.4 GHz 频宽设为 **20 MHz**，可让音频包在大流量突发时直接插队发出。
 
 ### 2. 缓冲余量权衡（如重度 Wi-Fi 环境下仍偶发卡顿）
 

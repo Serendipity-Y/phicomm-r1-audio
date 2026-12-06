@@ -45,6 +45,7 @@ if ($LASTEXITCODE -ne 0) {
 
 $onlineTarget = '^' + [regex]::Escape($Target) + '\s+device\s*$'
 if (-not ($connectedDevices -match $onlineTarget)) {
+    & $adb disconnect $Target | Out-Null
     & $adb connect $Target
 }
 

@@ -27,7 +27,11 @@ param(
     [int]$RaopPort = 52244,
 
     # Stream To Speaker Windows virtual endpoint keyword.
-    [string]$EndpointName = 'Stream To Speaker'
+    [string]$EndpointName = 'Stream To Speaker',
+
+    # Optional: ask Y/N before interrupting another device currently playing on R1.
+    # Default is immediate one-click takeover.
+    [switch]$ConfirmTakeover
 )
 
 $ErrorActionPreference = 'Stop'
@@ -113,17 +117,17 @@ function Test-TcpPort([string]$ip, [int]$port, [int]$timeoutMs = 1000) {
 }
 
 function Invoke-SoftStereoWake {
-    # Short -42 dB 44.1 kHz 16-bit stereo WAV wakes Stream To Speaker's on-demand AirPlay handshake
+    # Short -36 dB 44.1 kHz 16-bit stereo WAV wakes Stream To Speaker's on-demand AirPlay handshake
     # without any loud chime (never use mono WAV, which crashes Stream To Speaker 0.2.0).
     $wavPath = Join-Path ([IO.Path]::GetTempPath()) ("r1-takeover-wake-" + [guid]::NewGuid().ToString('N') + ".wav")
     try {
         $pyCode = @"
 import math, struct, wave
-sr, dur = 44100, 0.45
+sr, dur = 44100, 0.9
 n = int(sr * dur)
 buf = bytearray()
 for i in range(n):
-    v = int(220 * math.sin(2 * math.pi * 440 * i / sr))
+    v = int(500 * math.sin(2 * math.pi * 440 * i / sr))
     buf += struct.pack('<hh', v, v)
 with wave.open(r'$wavPath', 'wb') as wf:
     wf.setnchannels(2); wf.setsampwidth(2); wf.setframerate(sr); wf.writeframes(buf)
@@ -137,6 +141,15 @@ with wave.open(r'$wavPath', 'wb') as wf:
         if (Test-Path -LiteralPath $wavPath) {
             Remove-Item -LiteralPath $wavPath -Force -ErrorAction SilentlyContinue
         }
+    }
+}
+
+function Ensure-AdbOnline([string]$target) {
+    $devs = @(& $adbExe devices 2>&1)
+    $onlineRx = '^' + [regex]::Escape($target) + '\s+device\s*$'
+    if (-not ($devs -match $onlineRx)) {
+        $null = & $adbExe disconnect $target 2>&1
+        $null = & $adbExe connect $target 2>&1
     }
 }
 
@@ -156,7 +169,7 @@ if ($existingConn -and $role0 -eq $endpointGuid -and $role1 -eq $endpointGuid) {
 
 # Step 1: Check R1 occupancy via ADB; if another device owns 52244, cleanly recycle mediacenter.
 if ($adbExe) {
-    $null = & $adbExe connect $adbTarget 2>&1
+    Ensure-AdbOnline $adbTarget
     $portHex = '{0:X4}' -f $RaopPort
     $tcpLines = @(& $adbExe -s $adbTarget shell "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | grep -i :$portHex" 2>&1)
     $localIp = Get-LocalIp $r1Ip
@@ -171,7 +184,14 @@ if ($adbExe) {
         }
     }
     if ($otherPeer) {
-        Write-Output "R1 is currently held by $otherPeer - recycling R1 receiver for clean handover..."
+        Write-Host ("[TAKEOVER] R1 is currently playing audio from {0} - switching to this PC..." -f $otherPeer) -ForegroundColor Yellow
+        if ($ConfirmTakeover) {
+            $ans = Read-Host "Interrupt $otherPeer and take over R1? [y/N]"
+            if ($ans -notmatch '^(y|yes)$') {
+                Write-Output 'Takeover cancelled.'
+                exit 0
+            }
+        }
         $null = & $adbExe -s $adbTarget shell "am force-stop com.droidlogic.mediacenter && am start -n com.droidlogic.mediacenter/.MediaCenterActivity" 2>&1
         $ready = $false
         for ($i = 0; $i -lt 16; $i++) {

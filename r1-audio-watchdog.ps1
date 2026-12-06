@@ -1,20 +1,33 @@
-﻿# R1 音频看门狗 v8 —— 持续守护 Windows -> R1 AirPlay、底灯多色呼吸，并支持多机礼让
+﻿[CmdletBinding()]
+param(
+    # 角色：Primary（主力机，默认）或 Secondary（副机：用户不在 R1 时彻底静默，绝不开机抢连或动 R1 接收端）
+    [ValidateSet('Primary', 'Secondary')]
+    [string]$Role = 'Primary'
+)
+
+# R1 音频看门狗 v9 —— 持续守护 Windows -> R1 AirPlay、底灯多色呼吸，并彻底根治多机互抢
+#
+# v9（2026-12-06）：
+# - 新增显式主/副机角色参数（-Role Primary | Secondary，默认 Primary 向后兼容）：
+#   Secondary（副机）模式下，只要本机用户当前不在 R1（且无待拉回的自身故障回退），看门狗
+#   完全静默——不重启未运行的 Stream、不探测/重启 R1 接收端、不发 ADB，从根上杜绝副机
+#   登录或程序崩溃时抢断主力机。只有通过 r1-takeover.ps1 或手动切到 R1 后才介入守护。
+# - 修复「程序已死重启分支漏掉礼让检查」：即便是 Primary 主力机，在用户用耳机且程序死亡
+#   需要重启前、以及故障回退拉回前，也全部经过统一的多机占用门禁 Test-SafeToTouchR1。
+# - 修复「接收端恢复分支在礼让前执行」：需连续 2 轮端口不可达且经只读 /proc/net/tcp6
+#   确认 52244 无其他设备占用后才拉起 mediacenter，防止 Wi-Fi 瞬时抖动误动主力机会话。
+# - 修复「ADB 查询失败被误判为空闲」：Get-R1PeerStatus 改为带 PROBE_OK 哨兵的四态返回
+#   （Occupied / Free / Unknown / Disabled）。ADB 超时、离线或被他机占用返回 Unknown 时
+#   采取保守礼让（fail-closed），未装 adb 时返回 Disabled 不影响纯单机用户。
 #
 # v8（2026-12-06）：
-# - 多设备防互抢（双 Windows / 手机混用）：本机无会话且准备自愈前，先通过限时 ADB 读取
-#   R1 内核 /proc/net/tcp6（及 /proc/net/tcp）中 RAOP 端口当前 ESTABLISHED 的对端 IP。
-#   若对端是局域网里的另一台设备（非本机 IP），看门狗立刻礼让静默（不唤醒、不重启、
-#   不拉回输出），将复查退避到 15 秒并在查完后主动断开临时 ADB 避免两台电脑抢无线 ADB；
-#   等对方断开后自动恢复守护。
-# - 防流量波动卡顿配合：自动把 stream-to-speaker 主进程设为 High CPU 优先级（搭配系统
-#   DSCP 46 QoS 策略效果最佳）。
+# - 多设备防互抢（双 Windows / 手机混用）：读取 R1 内核 /proc/net/tcp6 中 RAOP 端口当前
+#   ESTABLISHED 对端 IP，被其他设备占用时礼让静默并断开临时 ADB。
+# - 防流量波动卡顿配合：自动把 stream-to-speaker 主进程设为 High CPU 优先级。
 #
 # v7（2026-12-06）：
-# - 增加底灯自动复活联动（$enableAmbientLight = $true）：R1 重启或断电后，设备端
-#   /data/local/tmp/r1-color-breathe.sh 进程会消失。看门狗在 AirPlay 会话健康时每
-#   60 秒通过限时 ADB 检查一次底灯状态；若进程不在且用户未用 -Mode Off 手动关灯，
-#   自动推入并重启底灯守护（默认带 10 分钟无播放自动熄灯、复播 3 秒自动重亮策略）。
-# - 处于 10 分钟闲置熄灯待机状态（sleeping）时看门狗不会误判重开，完全尊重休眠策略。
+# - 增加底灯自动复活联动（$enableAmbientLight = $true）：R1 重启后自动补推并拉起底灯
+#   守护（默认带 10 分钟无播放自动熄灯、复播 3 秒重亮策略），尊重 sleeping 与 manual-off。
 #
 # 背景：Stream To Speaker 0.2.0 存在四类问题：
 # 1) 静默退出 bug（进程无日志、无崩溃事件直接消失）；
@@ -125,6 +138,9 @@ $lightIdleThresholdKBps = 12
 $lightCheckIntervalSeconds = 60
 # 多设备礼让：检测到 R1 正被局域网另一台电脑或手机占用时的复查间隔（秒）。
 $occupiedCheckIntervalSeconds = 15
+# 连续多少次 TCP 端口不可达才触发 R1 接收端恢复，过滤单次 Wi-Fi 抖动。
+$unreachableChecksBeforeRecover = 2
+$isSecondary = ($Role -eq 'Secondary')
 # 自动将 stream-to-speaker 设为 High 优先级，减轻高负载下音频发包抖动。
 $elevateStreamPriority = $true
 $logFile = Join-Path $env:LOCALAPPDATA 'StreamToSpeaker\watchdog.log'
@@ -319,14 +335,26 @@ function Get-AppFallback {
     } catch { return $null }
 }
 
+# 带「离线自动重连」的无线 ADB shell 调用：当两台电脑共用一台 R1 的无线 ADB 时，
+# 另一台电脑连过之后本机 adbd 缓存容易卡在 offline 状态（单跑 adb connect 清不掉，
+# 必须先 disconnect 再 connect）。
+function Invoke-AdbShellWithRetry([string]$target, [string]$quotedShellCmd, [int]$timeoutMs = 5000) {
+    $null = Invoke-Adb @('connect', $target) 4000
+    $out = Invoke-Adb @('-s', $target, 'shell', $quotedShellCmd) $timeoutMs
+    if ($out -match 'device offline|error: closed|device not found|protocol fault|cannot connect') {
+        $null = Invoke-Adb @('disconnect', $target) 2000
+        $null = Invoke-Adb @('connect', $target) 4000
+        $out = Invoke-Adb @('-s', $target, 'shell', $quotedShellCmd) $timeoutMs
+    }
+    return $out
+}
+
 # 通过无线 ADB 重新拉起 R1 接收端。
 function Restore-R1Receiver([string]$ip) {
     if (-not $adbExe) { Watchdog-Log 'cannot recover R1 receiver: adb missing'; return $false }
     $target = '{0}:5555' -f $ip
-    $connect = Invoke-Adb @('connect', $target)
-    $start = Invoke-Adb @('-s', $target, 'shell', 'am', 'start', '-n', $receiverActivity) 15000
-    Watchdog-Log ("R1 receiver recovery issued via adb: connect: {0} | start: {1}" -f
-        ($connect -replace '\s+', ' '), ($start -replace '\s+', ' '))
+    $start = Invoke-AdbShellWithRetry $target ('"am start -n ' + $receiverActivity + '"') 15000
+    Watchdog-Log ("R1 receiver recovery issued via adb: {0}" -f ($start -replace '\s+', ' '))
     return $true
 }
 
@@ -335,9 +363,8 @@ function Ensure-R1AmbientLight([string]$ip) {
     if (-not $enableAmbientLight -or -not $adbExe) { return }
     if (-not (Test-Path -LiteralPath $lightScriptLocal)) { return }
     $target = '{0}:5555' -f $ip
-    $null = Invoke-Adb @('connect', $target) 5000
     $statusCmd = '"/system/bin/sh /data/local/tmp/r1-color-breathe.sh status 2>/dev/null || echo LIGHT_MISSING"'
-    $status = Invoke-Adb @('-s', $target, 'shell', $statusCmd) 5000
+    $status = Invoke-AdbShellWithRetry $target $statusCmd 5000
     if ($status -match 'is running|is sleeping|manual-off') { return }
     if ($status -match 'timed out|offline|device not found|cannot connect|failed:|error:') { return }
 
@@ -400,16 +427,23 @@ function ConvertFrom-ProcNetHexIp([string]$hexAddr) {
     return '{0}.{1}.{2}.{3}' -f $b0, $b1, $b2, $b3
 }
 
-# 查询 R1 当前是否正被局域网内另一台设备（非本机 IP）占用 RAOP 端口。
-# 返回对方 IPv4 字符串；空闲或仅本机残骸连接或查不到时返回 ''。
-function Get-R1OtherPeer([string]$r1Ip, [int]$port) {
-    if (-not $adbExe) { return '' }
+# 查询 R1 当前 RAOP 端口的占用状态（带 PROBE_OK 哨兵的四态返回，绝不把查询失败当成空闲）：
+# - Occupied : 已被局域网内另一台设备（非本机 IP）ESTABLISHED 占用
+# - Free     : 查询成功且无其他设备占用（空闲，或仅有本机刚崩的残骸连接）
+# - Unknown  : ADB 超时 / 离线 / 被另一台电脑抢占等查询失败（保守礼让，不盲目抢连）
+# - Disabled : 本机未安装 adb（纯单机无 ADB 场景不阻断原有自愈）
+function Get-R1PeerStatus([string]$r1Ip, [int]$port) {
+    if (-not $adbExe) {
+        return @{ State = 'Disabled'; Peer = ''; Detail = 'adb missing' }
+    }
     $target = '{0}:5555' -f $r1Ip
     $portHex = '{0:X4}' -f $port
-    $null = Invoke-Adb @('connect', $target) 4000
-    $cmd = '"cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | grep -i :' + $portHex + '"'
-    $out = Invoke-Adb @('-s', $target, 'shell', $cmd) 4000
-    if (-not $out -or $out -match 'timed out|offline|device not found|cannot connect|failed:|error:') { return '' }
+    $cmd = '"cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | grep -i :' + $portHex + '; echo PROBE_OK"'
+    $out = Invoke-AdbShellWithRetry $target $cmd 4000
+    if (-not $out -or ($out -notmatch 'PROBE_OK') -or ($out -match 'timed out|offline|device not found|cannot connect|failed:|error:')) {
+        $reason = if ($out) { ($out -replace '\s+', ' ').Trim() } else { 'empty response' }
+        return @{ State = 'Unknown'; Peer = ''; Detail = $reason }
+    }
 
     $localIp = Get-LocalIpForTarget $r1Ip
     $otherPeer = ''
@@ -427,8 +461,52 @@ function Get-R1OtherPeer([string]$r1Ip, [int]$port) {
     if ($otherPeer) {
         # 确认被其他设备占用时立刻释放本机临时 ADB 连接，避免两台电脑互抢无线 adbd。
         $null = Invoke-Adb @('disconnect', $target) 2000
+        return @{ State = 'Occupied'; Peer = $otherPeer; Detail = "occupied by $otherPeer" }
     }
-    return $otherPeer
+    return @{ State = 'Free'; Peer = ''; Detail = 'no other peer' }
+}
+
+# 统一的多机礼让门禁：在执行任何可能影响 R1 的动作（重启 Stream、唤醒、拉回输出、重启接收端）
+# 之前必须通过此检查。返回 $true 表示可安全动作，$false 表示必须礼让静默。
+function Test-SafeToTouchR1([string]$r1Ip, [int]$port, [string]$actionLabel, [bool]$forceFresh = $false) {
+    $isStandingDown = ([bool]$script:occupiedByPeer) -or $script:peerUnknown
+    $needProbe = $forceFresh -or (-not $isStandingDown) -or
+        (((Get-Date) - $script:lastOccupiedCheck).TotalSeconds -ge $occupiedCheckIntervalSeconds)
+
+    if ($needProbe) {
+        $script:lastOccupiedCheck = Get-Date
+        $st = Get-R1PeerStatus $r1Ip $port
+        switch ($st.State) {
+            'Occupied' {
+                if ($script:occupiedByPeer -ne $st.Peer) {
+                    Watchdog-Log ("R1 is in use by {0} - standing down ({1})" -f $st.Peer, $actionLabel)
+                    $script:occupiedByPeer = $st.Peer
+                }
+                $script:peerUnknown = $false
+                return $false
+            }
+            'Unknown' {
+                if (-not $script:peerUnknown) {
+                    Watchdog-Log ("cannot verify R1 occupancy via adb ({0}) - standing down conservatively ({1})" -f $st.Detail, $actionLabel)
+                    $script:peerUnknown = $true
+                }
+                $script:occupiedByPeer = ''
+                return $false
+            }
+            default {
+                if ($script:occupiedByPeer) {
+                    Watchdog-Log ("R1 released by {0} - resuming normal watch" -f $script:occupiedByPeer)
+                    $script:occupiedByPeer = ''
+                }
+                if ($script:peerUnknown) {
+                    Watchdog-Log 'R1 occupancy check recovered (free) - resuming normal watch'
+                    $script:peerUnknown = $false
+                }
+                return $true
+            }
+        }
+    }
+    return (-not $isStandingDown)
 }
 
 # 将 stream-to-speaker 进程设为 High 优先级，减少网络/CPU 突发时的音频调度抖动。
@@ -529,6 +607,7 @@ function Restart-App([array]$procs, [string]$why) {
 
 $loop = 0
 $r1Down = $false
+$unreachableChecks = 0
 $noSessionChecks = 0
 # $phase：「程序活着、输出在 R1、却无会话」时上一步做过的动作，用来决定下一步。
 $phase = ''
@@ -540,6 +619,7 @@ $lastFallbackSeen = Get-Date
 $userWantsR1 = $false
 $warnedUnknown = $false
 $occupiedByPeer = ''
+$peerUnknown = $false
 $lastOccupiedCheck = [datetime]::MinValue
 $lastRecoverAttempt = [datetime]::MinValue
 $lastWake = [datetime]::MinValue
@@ -547,8 +627,8 @@ $lastRestart = [datetime]::MinValue
 $lastEndpointCheck = [datetime]::MinValue
 $lastLightCheck = [datetime]::MinValue
 
-Watchdog-Log ("watchdog started (v8: peer-aware multi-PC yield; high-prio={0}; ambient light guard={1}, idle={2}s)" -f
-    $elevateStreamPriority, $enableAmbientLight, $lightIdleTimeoutSeconds)
+Watchdog-Log ("watchdog started (v9: role={0}; fail-closed peer yield; high-prio={1}; ambient light guard={2}, idle={3}s)" -f
+    $Role, $elevateStreamPriority, $enableAmbientLight, $lightIdleTimeoutSeconds)
 
 while ($true) {
     try {
@@ -574,7 +654,9 @@ while ($true) {
 
         if ($conn) {
             if ($r1Down) { Watchdog-Log 'R1 receiver reachable again and session restored'; $r1Down = $false }
+            $unreachableChecks = 0
             if ($occupiedByPeer) { $occupiedByPeer = '' }
+            if ($peerUnknown) { $peerUnknown = $false }
             # 会话正常说明程序正把声音送到 R1，即用户在 R1 上。
             $userWantsR1 = $true
             if ($fallback) {
@@ -594,27 +676,8 @@ while ($true) {
             continue
         }
 
-        # 无会话：先探测接收端。恢复接收端不会改变用户在 Windows 上听到的设备，
-        # 因此始终允许执行。
-        $reachable = Test-TcpPort $ep.Ip $ep.Port
-        if (-not $reachable) {
-            if (-not $r1Down) {
-                Watchdog-Log ("R1 RTSP {0}:{1} unreachable - receiver down, recovering" -f $ep.Ip, $ep.Port)
-                $r1Down = $true
-            }
-            if (((Get-Date) - $lastRecoverAttempt).TotalSeconds -ge $recoverCooldownSeconds) {
-                Watchdog-Log 'recovering R1 receiver via adb'
-                Restore-R1Receiver $ep.Ip | Out-Null
-                $lastRecoverAttempt = Get-Date
-            }
-            $phase = ''
-            $noSessionChecks = 0
-            continue
-        }
-        if ($r1Down) { $r1Down = $false }
-
-        # 以下动作都可能改变用户听到的设备，因此必须先确切知道用户当前把音频
-        # 路由到哪里。Stream 端点 GUID 定期重新探测（驱动重装后会变）。
+        # 无会话：先读取本机 Windows 当前默认输出（纯本机 COM，零网络/ADB 开销）。
+        # Stream 端点 GUID 定期重新探测（驱动重装后会变）。
         if (((Get-Date) - $lastEndpointCheck).TotalSeconds -ge $endpointCheckSeconds) {
             $lastEndpointCheck = Get-Date
             $previousGuid = $streamEndpointGuid
@@ -627,57 +690,66 @@ while ($true) {
                 Watchdog-Log ("could not detect the '{0}' endpoint - staying silent" -f $streamEndpointName)
             }
         }
-        if (-not $streamEndpointGuid) { continue }
+        if (-not $streamEndpointGuid) { Start-Sleep -Seconds $intervalSeconds; continue }
         $roles = Get-OutputRoles
         if (-not $roles.ContainsKey(0) -or -not $roles.ContainsKey(1)) {
             if (-not $warnedUnknown) {
                 Watchdog-Log 'cannot read the current output - staying silent to avoid stealing it'
                 $warnedUnknown = $true
             }
+            Start-Sleep -Seconds $intervalSeconds
             continue
         }
         $warnedUnknown = $false
         $userOnR1 = Test-UserOnR1 $roles
 
-        # 多设备礼让检查：只要本机打算对 R1 动手（用户在 R1，或准备把程序回退拉回 R1），
-        # 先查 R1 当前是否正被局域网另一台电脑或手机占用。若被占用，彻底静默礼让，绝不抢设备。
-        if ($userOnR1 -or ($fallback -and $userWantsR1)) {
-            $shouldProbePeer = (-not $occupiedByPeer) -or
-                (((Get-Date) - $lastOccupiedCheck).TotalSeconds -ge $occupiedCheckIntervalSeconds)
-            if ($shouldProbePeer) {
-                $lastOccupiedCheck = Get-Date
-                $peer = Get-R1OtherPeer $ep.Ip $ep.Port
-                if ($peer) {
-                    if ($occupiedByPeer -ne $peer) {
-                        Watchdog-Log ("R1 is in use by {0} - standing down to avoid conflict" -f $peer)
-                        $occupiedByPeer = $peer
-                    }
-                }
-                elseif ($occupiedByPeer) {
-                    Watchdog-Log ("R1 released by {0} - resuming normal watch" -f $occupiedByPeer)
-                    $occupiedByPeer = ''
-                }
-            }
-            if ($occupiedByPeer) {
-                $phase = ''
-                $noSessionChecks = 0
-                if ($fallback) { $fallback = $null }
-                Start-Sleep -Seconds $intervalSeconds
-                continue
-            }
-        }
-        elseif ($occupiedByPeer) {
-            $occupiedByPeer = ''
+        # 副机硬边界（Secondary 模式）：只要用户当前不在 R1 且没有待处理的自身故障回退，
+        # 彻底静默——不重启未运行的 Stream、不探测/重启 R1 接收端、不碰无线 ADB，杜绝抢连主力机。
+        if ($isSecondary -and (-not $userOnR1) -and (-not ($fallback -and $userWantsR1))) {
+            $phase = ''
+            $noSessionChecks = 0
+            $unreachableChecks = 0
+            $r1Down = $false
+            if ($fallback) { $fallback = $null }
+            $userWantsR1 = $false
+            if ($occupiedByPeer) { $occupiedByPeer = '' }
+            if ($peerUnknown) { $peerUnknown = $false }
+            Start-Sleep -Seconds $intervalSeconds
+            continue
         }
 
+        # 探测 R1 RTSP 端口可达性。需连续失败达到阈值且经多机礼让门禁确认无人占用后，
+        # 才通过 ADB 拉起接收端，防止单次 Wi-Fi 抖动误伤另一台正在播放的电脑。
+        $reachable = Test-TcpPort $ep.Ip $ep.Port
+        if (-not $reachable) {
+            $unreachableChecks++
+            if ($unreachableChecks -ge $unreachableChecksBeforeRecover) {
+                if (-not $r1Down) {
+                    Watchdog-Log ("R1 RTSP {0}:{1} unreachable ({2} checks) - verifying before recovery" -f $ep.Ip, $ep.Port, $unreachableChecks)
+                    $r1Down = $true
+                }
+                if (((Get-Date) - $lastRecoverAttempt).TotalSeconds -ge $recoverCooldownSeconds) {
+                    if (Test-SafeToTouchR1 $ep.Ip $ep.Port 'receiver recovery' $true) {
+                        Watchdog-Log 'recovering R1 receiver via adb'
+                        Restore-R1Receiver $ep.Ip | Out-Null
+                    }
+                    $lastRecoverAttempt = Get-Date
+                }
+            }
+            $phase = ''
+            $noSessionChecks = 0
+            Start-Sleep -Seconds $intervalSeconds
+            continue
+        }
+        $unreachableChecks = 0
+        if ($r1Down) { $r1Down = $false }
+
         if (-not $userOnR1) {
-            # 用户在耳机或别的设备上：不 wake、不动输出。只有程序已死才重启，
-            # 并在重启后把输出恢复回去。
+            # 用户在耳机或别的设备上：不 wake、不动输出。
             $phase = ''
             $noSessionChecks = 0
             if ($fallback) {
-                # 程序把声音挪走了。只有输出还停在它挪到的那台设备上才切回 R1；用户之后
-                # 又换过设备、或挪走太久以前，都当作用户已有自己的安排。
+                # 程序把声音挪走了。先检查本地条件，再经多机礼让门禁确认 R1 未被他人接管才拉回。
                 if (($roles[0] -ne $fallback.Device) -or ($roles[1] -ne $fallback.Device)) {
                     Watchdog-Log ("output has moved on to another device (console={0}, multimedia={1}) - leaving it alone" -f $roles[0], $roles[1])
                     $fallback = $null
@@ -692,37 +764,54 @@ while ($true) {
                     $fallback = $null
                 }
                 elseif ($mainProcs.Count -gt 0) {
-                    # 输出离开 R1 后程序不再自己发起握手，必须由这里切回去。
-                    $roleArgs = @()
-                    if (-not $fallback.Comms) { $roleArgs = @('--roles=0,1') }
-                    $out = & $pythonExe $audioSetter $streamEndpointGuid @roleArgs 2>&1
-                    Watchdog-Log ("receiver is back - putting the output back on R1 (the app had moved it to {0}): {1}" -f
-                        $fallback.Device, (($out -join ' ') -replace '\s+', ' ').Trim())
-                    $fallback = $null
+                    if (-not (Test-SafeToTouchR1 $ep.Ip $ep.Port 'fallback pullback' $true)) {
+                        $fallback = $null
+                    }
+                    else {
+                        # 输出离开 R1 后程序不再自己发起握手，必须由这里切回去。
+                        $roleArgs = @()
+                        if (-not $fallback.Comms) { $roleArgs = @('--roles=0,1') }
+                        $out = & $pythonExe $audioSetter $streamEndpointGuid @roleArgs 2>&1
+                        Watchdog-Log ("receiver is back - putting the output back on R1 (the app had moved it to {0}): {1}" -f
+                            $fallback.Device, (($out -join ' ') -replace '\s+', ' ').Trim())
+                        $fallback = $null
+                    }
                 }
             }
             if (-not $fallback) { $userWantsR1 = $false }
             if ($mainProcs.Count -eq 0 -and
                 ((Get-Date) - $lastRestart).TotalSeconds -ge $restartCooldownSeconds) {
-                Watchdog-Log ("user is not on R1 (console={0}, multimedia={1}); restarting dead app and restoring output" -f $roles[0], $roles[1])
-                Restart-App $procs 'app dead while user is on another device'
-                $lastRestart = Get-Date
-                # 等到程序真正把输出接管过去再恢复：恢复得太早没有意义，固定等 8 秒
-                # 则让用户多听 8 秒错的设备（程序通常约 2 秒完成接管）。
-                for ($i = 0; $i -lt 10; $i++) {
-                    Start-Sleep -Seconds 1
-                    $taken = Get-OutputRoles
-                    if ($taken.ContainsKey(0) -and $taken[0] -eq $streamEndpointGuid) { break }
+                # 即便是主力机，拉起死掉的 Stream 前也必须确认 R1 未被另一台设备占用，
+                # 防止 Stream 带 --player 启动瞬间抢断正在用 R1 的副机或手机。
+                if (Test-SafeToTouchR1 $ep.Ip $ep.Port 'dead app restart' $true) {
+                    Watchdog-Log ("user is not on R1 (console={0}, multimedia={1}); restarting dead app and restoring output" -f $roles[0], $roles[1])
+                    Restart-App $procs 'app dead while user is on another device'
+                    $lastRestart = Get-Date
+                    # 等到程序真正把输出接管过去再恢复：恢复得太早没有意义，固定等 8 秒
+                    # 则让用户多听 8 秒错的设备（程序通常约 2 秒完成接管）。
+                    for ($i = 0; $i -lt 10; $i++) {
+                        Start-Sleep -Seconds 1
+                        $taken = Get-OutputRoles
+                        if ($taken.ContainsKey(0) -and $taken[0] -eq $streamEndpointGuid) { break }
+                    }
+                    # 回退未处理时不恢复：重启后的程序会把输出指向 R1 并自己连上，那正是
+                    # 想要的结果。
+                    if (-not $fallback) { Restore-Output $roles }
                 }
-                # 回退未处理时不恢复：重启后的程序会把输出指向 R1 并自己连上，那正是
-                # 想要的结果。
-                if (-not $fallback) { Restore-Output $roles }
             }
+            Start-Sleep -Seconds $intervalSeconds
             continue
         }
         if ($fallback) { $fallback = $null }
 
-        # 用户在 R1：这里自愈是安全的。
+        # 用户在 R1：先过多机礼让门禁，确认 R1 未被其他设备占用且 ADB 查询正常才执行自愈。
+        if (-not (Test-SafeToTouchR1 $ep.Ip $ep.Port 'session recovery' $false)) {
+            $phase = ''
+            $noSessionChecks = 0
+            Start-Sleep -Seconds $intervalSeconds
+            continue
+        }
+
         $userWantsR1 = $true
         if ($mainProcs.Count -eq 0) {
             if (((Get-Date) - $lastRestart).TotalSeconds -ge $restartCooldownSeconds) {
