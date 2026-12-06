@@ -1,4 +1,13 @@
-﻿# R1 音频看门狗 v7 —— 让 Windows -> R1 的 AirPlay 声音流持续在线，并守护底灯多色呼吸
+﻿# R1 音频看门狗 v8 —— 持续守护 Windows -> R1 AirPlay、底灯多色呼吸，并支持多机礼让
+#
+# v8（2026-12-06）：
+# - 多设备防互抢（双 Windows / 手机混用）：本机无会话且准备自愈前，先通过限时 ADB 读取
+#   R1 内核 /proc/net/tcp6（及 /proc/net/tcp）中 RAOP 端口当前 ESTABLISHED 的对端 IP。
+#   若对端是局域网里的另一台设备（非本机 IP），看门狗立刻礼让静默（不唤醒、不重启、
+#   不拉回输出），将复查退避到 15 秒并在查完后主动断开临时 ADB 避免两台电脑抢无线 ADB；
+#   等对方断开后自动恢复守护。
+# - 防流量波动卡顿配合：自动把 stream-to-speaker 主进程设为 High CPU 优先级（搭配系统
+#   DSCP 46 QoS 策略效果最佳）。
 #
 # v7（2026-12-06）：
 # - 增加底灯自动复活联动（$enableAmbientLight = $true）：R1 重启或断电后，设备端
@@ -114,6 +123,10 @@ $enableAmbientLight = $true
 $lightIdleTimeoutSeconds = 600
 $lightIdleThresholdKBps = 12
 $lightCheckIntervalSeconds = 60
+# 多设备礼让：检测到 R1 正被局域网另一台电脑或手机占用时的复查间隔（秒）。
+$occupiedCheckIntervalSeconds = 15
+# 自动将 stream-to-speaker 设为 High 优先级，减轻高负载下音频发包抖动。
+$elevateStreamPriority = $true
 $logFile = Join-Path $env:LOCALAPPDATA 'StreamToSpeaker\watchdog.log'
 $appLogPath = Join-Path $env:LOCALAPPDATA 'StreamToSpeaker\stream-to-speaker.log'
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -349,6 +362,85 @@ function Ensure-R1AmbientLight([string]$ip) {
     }
 }
 
+# 获取本机访问目标 R1 所使用的本地 IPv4 地址，用来区分「别人占用」与「本机刚崩的残骸连接」。
+function Get-LocalIpForTarget([string]$remoteIp) {
+    try {
+        $route = Find-NetRoute -RemoteIPAddress $remoteIp -ErrorAction SilentlyContinue
+        if ($route) {
+            $ip = ($route | Where-Object { $_.IPAddress -and $_.IPAddress -notlike '127.*' } | Select-Object -First 1).IPAddress
+            if ($ip) { return $ip }
+        }
+    } catch {}
+    try {
+        $parts = $remoteIp -split '\.'
+        if ($parts.Count -eq 4) {
+            $prefix = ($parts[0..2] -join '.') + '.'
+            $addr = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                Where-Object { $_.IPAddress -like ($prefix + '*') } | Select-Object -First 1
+            if ($addr) { return $addr.IPAddress }
+        }
+    } catch {}
+    return ''
+}
+
+# 将 /proc/net/tcp(6) 中的小端十六进制 IPv4（8 位或 IPv4-mapped 32 位后 8 位）转为点分十进制。
+function ConvertFrom-ProcNetHexIp([string]$hexAddr) {
+    if (-not $hexAddr) { return '' }
+    $h = $hexAddr.Trim().ToUpperInvariant()
+    if ($h.Length -eq 32 -and $h.StartsWith('0000000000000000FFFF0000')) {
+        $h = $h.Substring(24, 8)
+    }
+    elseif ($h.Length -ne 8) {
+        return ''
+    }
+    $b0 = [Convert]::ToInt32($h.Substring(6, 2), 16)
+    $b1 = [Convert]::ToInt32($h.Substring(4, 2), 16)
+    $b2 = [Convert]::ToInt32($h.Substring(2, 2), 16)
+    $b3 = [Convert]::ToInt32($h.Substring(0, 2), 16)
+    return '{0}.{1}.{2}.{3}' -f $b0, $b1, $b2, $b3
+}
+
+# 查询 R1 当前是否正被局域网内另一台设备（非本机 IP）占用 RAOP 端口。
+# 返回对方 IPv4 字符串；空闲或仅本机残骸连接或查不到时返回 ''。
+function Get-R1OtherPeer([string]$r1Ip, [int]$port) {
+    if (-not $adbExe) { return '' }
+    $target = '{0}:5555' -f $r1Ip
+    $portHex = '{0:X4}' -f $port
+    $null = Invoke-Adb @('connect', $target) 4000
+    $cmd = '"cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | grep -i :' + $portHex + '"'
+    $out = Invoke-Adb @('-s', $target, 'shell', $cmd) 4000
+    if (-not $out -or $out -match 'timed out|offline|device not found|cannot connect|failed:|error:') { return '' }
+
+    $localIp = Get-LocalIpForTarget $r1Ip
+    $otherPeer = ''
+    foreach ($line in ($out -split "`r?`n")) {
+        $t = $line.Trim()
+        # 格式：<slot>: <local_hex>:<lport> <rem_hex>:<rport> <state_hex> ...
+        if ($t -match '^\d+:\s+[0-9A-Fa-f]+:' + $portHex + '\s+([0-9A-Fa-f]+):[0-9A-Fa-f]{4}\s+01\b') {
+            $peerIp = ConvertFrom-ProcNetHexIp $matches[1]
+            if ($peerIp -and $peerIp -ne '0.0.0.0' -and $peerIp -ne '127.0.0.1' -and $peerIp -ne $localIp) {
+                $otherPeer = $peerIp
+                break
+            }
+        }
+    }
+    if ($otherPeer) {
+        # 确认被其他设备占用时立刻释放本机临时 ADB 连接，避免两台电脑互抢无线 adbd。
+        $null = Invoke-Adb @('disconnect', $target) 2000
+    }
+    return $otherPeer
+}
+
+# 将 stream-to-speaker 进程设为 High 优先级，减少网络/CPU 突发时的音频调度抖动。
+function Ensure-StreamHighPriority([array]$procs) {
+    if (-not $elevateStreamPriority -or -not $procs) { return }
+    foreach ($p in $procs) {
+        try {
+            if ($p.PriorityClass -ne 'High') { $p.PriorityClass = 'High' }
+        } catch {}
+    }
+}
+
 # 把承载播放音频的 role 恢复为用户原先的设备。用于「用户在别的设备上时重启
 # 程序」之后——因为 Stream To Speaker 启动会把默认输出指向自己的虚拟端点。
 function Restore-Output($roles) {
@@ -431,6 +523,8 @@ function Restart-App([array]$procs, [string]$why) {
     foreach ($p in $procs) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Seconds 2
     Start-Process -FilePath $exe -ArgumentList $playerArgs
+    Start-Sleep -Milliseconds 500
+    Ensure-StreamHighPriority @(Get-Process stream-to-speaker -ErrorAction SilentlyContinue)
 }
 
 $loop = 0
@@ -445,13 +539,16 @@ $lastFallbackSeen = Get-Date
 # 回退之后才会把声音拉回 R1——用户本来就在耳机上时一律不动。
 $userWantsR1 = $false
 $warnedUnknown = $false
+$occupiedByPeer = ''
+$lastOccupiedCheck = [datetime]::MinValue
 $lastRecoverAttempt = [datetime]::MinValue
 $lastWake = [datetime]::MinValue
 $lastRestart = [datetime]::MinValue
 $lastEndpointCheck = [datetime]::MinValue
 $lastLightCheck = [datetime]::MinValue
 
-Watchdog-Log ("watchdog started (v7: never steals user output; ambient light guard={0}, idle={1}s)" -f $enableAmbientLight, $lightIdleTimeoutSeconds)
+Watchdog-Log ("watchdog started (v8: peer-aware multi-PC yield; high-prio={0}; ambient light guard={1}, idle={2}s)" -f
+    $elevateStreamPriority, $enableAmbientLight, $lightIdleTimeoutSeconds)
 
 while ($true) {
     try {
@@ -477,6 +574,7 @@ while ($true) {
 
         if ($conn) {
             if ($r1Down) { Watchdog-Log 'R1 receiver reachable again and session restored'; $r1Down = $false }
+            if ($occupiedByPeer) { $occupiedByPeer = '' }
             # 会话正常说明程序正把声音送到 R1，即用户在 R1 上。
             $userWantsR1 = $true
             if ($fallback) {
@@ -488,6 +586,7 @@ while ($true) {
                 $phase = ''
             }
             $noSessionChecks = 0
+            Ensure-StreamHighPriority $procs
             if ($enableAmbientLight -and ((Get-Date) - $lastLightCheck).TotalSeconds -ge $lightCheckIntervalSeconds) {
                 $lastLightCheck = Get-Date
                 Ensure-R1AmbientLight $ep.Ip
@@ -539,6 +638,37 @@ while ($true) {
         }
         $warnedUnknown = $false
         $userOnR1 = Test-UserOnR1 $roles
+
+        # 多设备礼让检查：只要本机打算对 R1 动手（用户在 R1，或准备把程序回退拉回 R1），
+        # 先查 R1 当前是否正被局域网另一台电脑或手机占用。若被占用，彻底静默礼让，绝不抢设备。
+        if ($userOnR1 -or ($fallback -and $userWantsR1)) {
+            $shouldProbePeer = (-not $occupiedByPeer) -or
+                (((Get-Date) - $lastOccupiedCheck).TotalSeconds -ge $occupiedCheckIntervalSeconds)
+            if ($shouldProbePeer) {
+                $lastOccupiedCheck = Get-Date
+                $peer = Get-R1OtherPeer $ep.Ip $ep.Port
+                if ($peer) {
+                    if ($occupiedByPeer -ne $peer) {
+                        Watchdog-Log ("R1 is in use by {0} - standing down to avoid conflict" -f $peer)
+                        $occupiedByPeer = $peer
+                    }
+                }
+                elseif ($occupiedByPeer) {
+                    Watchdog-Log ("R1 released by {0} - resuming normal watch" -f $occupiedByPeer)
+                    $occupiedByPeer = ''
+                }
+            }
+            if ($occupiedByPeer) {
+                $phase = ''
+                $noSessionChecks = 0
+                if ($fallback) { $fallback = $null }
+                Start-Sleep -Seconds $intervalSeconds
+                continue
+            }
+        }
+        elseif ($occupiedByPeer) {
+            $occupiedByPeer = ''
+        }
 
         if (-not $userOnR1) {
             # 用户在耳机或别的设备上：不 wake、不动输出。只有程序已死才重启，

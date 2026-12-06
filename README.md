@@ -159,6 +159,8 @@ Stream To Speaker 0.2.0 在本设备上实测有三类稳定性问题：
 * **绝不抢走你正在用的设备**。Stream To Speaker 启动时必定把 Windows 默认输出指向自己的虚拟端点，所以「重启程序」这个动作本身就可能把耳机抢走。看门狗因此只在确认你就在 R1 时才自愈；你用耳机时它保持静默，程序死了才会重启，并且**重启后立刻把 Console 与 Multimedia 恢复为你的设备**（程序一接管输出就恢复，通常不到 1 秒）。读不到输出状态时同样静默——宁可不自愈也不猜。
 * **程序把声音挪走后拉回来**。Stream To Speaker 只在日志里记录它自己改默认输出的动作（`Windows' output is now {…} for [Console, Multimedia]`），你手动切换时这行之前紧跟着 `giving the sound back`。据此可以区分两者：程序连不上 R1 而回退到耳机时，看门狗会记下这件事，等接收端恢复后把输出切回 R1，会话随之重建。为了不抢耳机，这条还有一道保险——看门狗必须先见过你在 R1 上（会话正常或读到输出在 R1）才会拉回；你本来就在耳机上时一律不动。
 * **唤醒机制**：针对上面第 3 类问题，恢复顺序必须是「先启动程序、再切换输出」，反之无效。唤醒只在用户本来就在 R1 时执行，并且只切换 Console 与 Multimedia，不改 Communications。
+* **多机 / 手机礼让（v8）**：准备对 R1 执行唤醒、重启或回退拉回前，先通过限时 ADB 读取 R1 内核 `/proc/net/tcp6`（及 `/proc/net/tcp`）中 RAOP 端口当前 `ESTABLISHED` 的对端 IP。若已被局域网内**另一台电脑或手机**占用，看门狗立刻进入礼让静默（每 15 秒复查一次并在查完主动断开临时 ADB，防止双机互抢无线 `adbd`），等对方断开后再自动恢复守护。
+* **自动高优先级（v8）**：看门狗自动将 `stream-to-speaker.exe` 设为 `High` 进程优先级，配合下面的 Windows DSCP 46 QoS 策略减轻网络/CPU 突发时的音频抖动。
 * Stream To Speaker 的安装路径自动探测（默认 Program Files 与 D:\ 盘均会尝试）；Stream 虚拟端点 GUID 按名称自动探测，之后每分钟复查一次（驱动重装后 GUID 会变）。需要按你的设备改的只有 `$playerArgs` 中的扬声器名称和作为回退用的 `$defaultR1Ip`。
 
 ### 实测结果
@@ -173,7 +175,7 @@ Stream To Speaker 0.2.0 在本设备上实测有三类稳定性问题：
 
 ### 部署
 
-把仓库中的 [r1-audio-watchdog.ps1](r1-audio-watchdog.ps1)、[set-default-audio.py](set-default-audio.py)、[r1-light-control.ps1](r1-light-control.ps1) 和 [r1-color-breathe.sh](r1-color-breathe.sh) 放到同一目录（例如 `D:\Stream To Speaker\scripts\`），按需把看门狗脚本里的 `$defaultR1Ip` 改为你的 R1 地址、`$playerArgs` 里的扬声器名称改为你的名称（不需要底灯联动时可将 `$enableAmbientLight` 设为 `$false`）。
+把仓库中的 [r1-audio-watchdog.ps1](r1-audio-watchdog.ps1)、[set-default-audio.py](set-default-audio.py)、[r1-light-control.ps1](r1-light-control.ps1)、[r1-color-breathe.sh](r1-color-breathe.sh) 和 [r1-takeover.ps1](r1-takeover.ps1) 放到同一目录（例如 `D:\Stream To Speaker\scripts\`），按需把看门狗脚本里的 `$defaultR1Ip` 改为你的 R1 地址、`$playerArgs` 里的扬声器名称改为你的名称（不需要底灯联动时可将 `$enableAmbientLight` 设为 `$false`）。
 
 用任务计划程序创建「登录时」触发的任务（只限当前用户会话），允许失败后每 1 分钟重启（上限 999 次）且无执行时限，这样看门狗自身异常也能被调度器拉起。可在 PowerShell 中一键注册与本机一致的守护任务：
 
@@ -192,6 +194,53 @@ Start-ScheduledTask 'R1 Audio Watchdog'
 动作日志在 `%LOCALAPPDATA%\StreamToSpeaker\watchdog.log`。**排查时不要用会持续读取该日志的脚本去盯它**：日志文件被别的进程反复读取期间，看门狗的写入会失败（它会把这些行留在内存里，下一次写日志时补上，但你会晚看到）。直接看文件、或停掉任务再看即可。
 
 看门狗依赖 Python 3（调用 `set-default-audio.py`）与 platform-tools（`adb`，用于接收端恢复）。缺少任一项时看门狗仍会运行，只是对应能力被禁用并写入日志。adb 命令都带时限（R1 断电时 `adb connect` 会阻塞约 20 秒，否则会拖住整个循环）。**脚本含中文注释，请保持 UTF-8 BOM 编码**——PowerShell 5.1 会把无 BOM 的 UTF-8 中文按 GBK 读取，某些字符的字节组合会被误解为 `{}` 或引号，导致解析失败。
+
+## 多台电脑 / 手机共用 R1（防互抢与一键接管）
+
+当同一局域网有多台 Windows 电脑（或电脑 + 手机）共用一台 R1 时，按以下组合即可彻底杜绝互抢卡顿：
+
+1. **所有电脑部署看门狗 v8**：当 R1 已被局域网内其他 IP 占用时，未持有连接那台电脑的看门狗会自动礼让静默并断开临时 ADB，绝不发起 RTSP `SETUP` 撞车；对方断开后，若主力机仍指向 R1 会自动接回。
+2. **区分主副机 + 开启原生空闲释放**：
+   * 仅主力机启用登录 30 秒自连任务（`Phicomm R1 Audio`）；副机只装看门狗 v8，不设开机抢连。
+   * 两台电脑均在 Stream To Speaker 的 `Settings` 中勾选 **`Switch back to this PC after 30 minutes with nothing playing`**（长时间离开后自动交出 R1，同时避免短暂停歌被频繁踢出）。
+3. **跨机切换用一键接管脚本 [r1-takeover.ps1](r1-takeover.ps1)**：
+   * 从电脑 A 换到电脑 B 时，无需回电脑 A 手动断开，在电脑 B 直接运行：
+
+```powershell
+# 自动从 Stream 日志识别 R1 地址（首次或日志为空时可加 -Target 192.0.2.20:5555）
+.\r1-takeover.ps1
+```
+
+   * 若 R1 空闲则直接切到本机建连（~2 秒）；若正被另一台设备占用，脚本会通过 ADB 快速重启 R1 接收端清场（跳过 20 秒冷却期）并立即由本机接管（~4 秒），原电脑的 v8 看门狗检测到新主人 IP 后自动礼让，不会反抢。
+
+## 抗流量波动防卡顿优化（QoS + 高优先级）
+
+R1 硬件仅支持 2.4 GHz Wi-Fi（约 72 Mbps），而 AirPlay `300 ms` 缓冲距离 R1 协议下限 `250 ms` 仅留有 `50 ms` 抖动余量。当电脑突发大流量下载/传输时，默认 Best Effort 队列会把每 8 ms 一帧的 UDP 音频包挤在后面排长队，表现为卡顿数秒后恢复。
+
+### 1. 给 `stream-to-speaker.exe` 配置 Windows DSCP 46 (EF) 最高音频优先级（零延迟代价）
+
+以**管理员身份**运行 PowerShell（Windows 10/11 专业版、企业版、工作站版适用；非域环境必须写 `Do not use NLA = 1` 策略才会真正打标生效）：
+
+```powershell
+# 1) 允许非域 Windows 对本地 QoS 策略生效 DSCP 打标
+New-Item -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\QoS' -Force | Out-Null
+New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\QoS' `
+    -Name 'Do not use NLA' -Value '1' -PropertyType String -Force | Out-Null
+
+# 2) 给 stream-to-speaker.exe 所有出站 UDP/TCP 流量打上 DSCP 46 (EF / WMM AC_VO 语音最高队列)
+Remove-NetQosPolicy -Name 'Phicomm R1 Audio Stream To Speaker' -Confirm:$false -ErrorAction SilentlyContinue
+New-NetQosPolicy -Name 'Phicomm R1 Audio Stream To Speaker' `
+    -AppPathNameMatchCondition 'stream-to-speaker.exe' `
+    -IPProtocolMatchCondition Both -NetworkProfile All -DSCPAction 46
+```
+
+* 撤销命令：`Remove-NetQosPolicy -Name 'Phicomm R1 Audio Stream To Speaker' -Confirm:$false`
+* 搭配看门狗 v8 内置的 `High` 进程优先级，以及路由器保持 **WMM 开启**、2.4 GHz 频宽设为 **20 MHz**，可让音频包在大流量突发时直接插队发出。
+
+### 2. 缓冲余量权衡（如重度 Wi-Fi 环境下仍偶发卡顿）
+
+* 优先保持 **`300 ms`** + 上述 QoS 策略；
+* 若主要听歌且网络波动较大，可在 Stream 面板点 4 次 **Add 25 ms**（调至 `400 ms`，抖动安全垫由 `50 ms` 翻 3 倍至 `150 ms`），或纯听歌时切到 **`Steadier`**（2000 ms）。
 
 ## 故障排查
 
