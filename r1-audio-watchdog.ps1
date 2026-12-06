@@ -1,4 +1,11 @@
-﻿# R1 音频看门狗 v6 —— 让 Windows -> R1 的 AirPlay 声音流持续在线
+﻿# R1 音频看门狗 v7 —— 让 Windows -> R1 的 AirPlay 声音流持续在线，并守护底灯多色呼吸
+#
+# v7（2026-12-06）：
+# - 增加底灯自动复活联动（$enableAmbientLight = $true）：R1 重启或断电后，设备端
+#   /data/local/tmp/r1-color-breathe.sh 进程会消失。看门狗在 AirPlay 会话健康时每
+#   60 秒通过限时 ADB 检查一次底灯状态；若进程不在且用户未用 -Mode Off 手动关灯，
+#   自动推入并重启底灯守护（默认带 10 分钟无播放自动熄灯、复播 3 秒自动重亮策略）。
+# - 处于 10 分钟闲置熄灯待机状态（sleeping）时看门狗不会误判重开，完全尊重休眠策略。
 #
 # 背景：Stream To Speaker 0.2.0 存在四类问题：
 # 1) 静默退出 bug（进程无日志、无崩溃事件直接消失）；
@@ -101,10 +108,17 @@ $judgeSeconds = 6
 # 程序回退发生后超过这么久就不再切回 R1（期间用户可能已经自己换过设备）。
 $fallbackExpireSeconds = 600
 $endpointCheckSeconds = 60
+# 底灯多色呼吸自动复活：R1 断电/重启后自动重新拉起（附带 10 分钟无播放自动熄灯策略）。
+# 不需要底灯联动时把 $enableAmbientLight 改为 $false，或在 R1 上执行 r1-light-control.ps1 -Mode Off。
+$enableAmbientLight = $true
+$lightIdleTimeoutSeconds = 600
+$lightIdleThresholdKBps = 12
+$lightCheckIntervalSeconds = 60
 $logFile = Join-Path $env:LOCALAPPDATA 'StreamToSpeaker\watchdog.log'
 $appLogPath = Join-Path $env:LOCALAPPDATA 'StreamToSpeaker\stream-to-speaker.log'
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $audioSetter = Join-Path $scriptDir 'set-default-audio.py'
+$lightScriptLocal = Join-Path $scriptDir 'r1-color-breathe.sh'
 # Stream To Speaker 安装的虚拟扬声器名称，按名称探测其 GUID。
 # 若你的端点名称不同，改 $streamEndpointName。
 $streamEndpointName = 'Stream To Speaker'
@@ -303,6 +317,38 @@ function Restore-R1Receiver([string]$ip) {
     return $true
 }
 
+# 检查并复活 R1 底灯多色呼吸守护（仅在会话健康且未手动关灯时触发）。
+function Ensure-R1AmbientLight([string]$ip) {
+    if (-not $enableAmbientLight -or -not $adbExe) { return }
+    if (-not (Test-Path -LiteralPath $lightScriptLocal)) { return }
+    $target = '{0}:5555' -f $ip
+    $null = Invoke-Adb @('connect', $target) 5000
+    $statusCmd = '"/system/bin/sh /data/local/tmp/r1-color-breathe.sh status 2>/dev/null || echo LIGHT_MISSING"'
+    $status = Invoke-Adb @('-s', $target, 'shell', $statusCmd) 5000
+    if ($status -match 'is running|is sleeping|manual-off') { return }
+    if ($status -match 'timed out|offline|device not found|cannot connect|failed:|error:') { return }
+
+    # 进程消失（如 R1 刚断电重启）且未手动关灯：推送纯 LF 脚本并重新启动（带闲置熄灯策略）。
+    $stagedLocal = $null
+    try {
+        $shellText = [IO.File]::ReadAllText($lightScriptLocal) -replace '\r\n', [string][char]10
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $stagedLocal = Join-Path ([IO.Path]::GetTempPath()) ("r1-color-breathe-wd-" + [guid]::NewGuid().ToString('N') + ".sh")
+        [IO.File]::WriteAllText($stagedLocal, $shellText, $utf8NoBom)
+        $push = Invoke-Adb @('-s', $target, 'push', ('"' + $stagedLocal + '"'), '/data/local/tmp/r1-color-breathe.sh.tmp') 8000
+        $startCmd = '"chmod 700 /data/local/tmp/r1-color-breathe.sh.tmp && mv /data/local/tmp/r1-color-breathe.sh.tmp /data/local/tmp/r1-color-breathe.sh && /system/bin/sh /data/local/tmp/r1-color-breathe.sh start ' + $lightIdleTimeoutSeconds + ' ' + $lightIdleThresholdKBps + '"'
+        $started = Invoke-Adb @('-s', $target, 'shell', $startCmd) 10000
+        Watchdog-Log ("R1 ambient light revived (idle={0}s): push: {1} | start: {2}" -f
+            $lightIdleTimeoutSeconds, ($push -replace '\s+', ' '), ($started -replace '\s+', ' '))
+    } catch {
+        Watchdog-Log ("R1 ambient light revive error: " + $_.Exception.Message)
+    } finally {
+        if ($stagedLocal -and (Test-Path -LiteralPath $stagedLocal)) {
+            Remove-Item -LiteralPath $stagedLocal -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 # 把承载播放音频的 role 恢复为用户原先的设备。用于「用户在别的设备上时重启
 # 程序」之后——因为 Stream To Speaker 启动会把默认输出指向自己的虚拟端点。
 function Restore-Output($roles) {
@@ -387,7 +433,6 @@ function Restart-App([array]$procs, [string]$why) {
     Start-Process -FilePath $exe -ArgumentList $playerArgs
 }
 
-Watchdog-Log 'watchdog started (v6: never steals the output the user selected)'
 $loop = 0
 $r1Down = $false
 $noSessionChecks = 0
@@ -404,6 +449,9 @@ $lastRecoverAttempt = [datetime]::MinValue
 $lastWake = [datetime]::MinValue
 $lastRestart = [datetime]::MinValue
 $lastEndpointCheck = [datetime]::MinValue
+$lastLightCheck = [datetime]::MinValue
+
+Watchdog-Log ("watchdog started (v7: never steals user output; ambient light guard={0}, idle={1}s)" -f $enableAmbientLight, $lightIdleTimeoutSeconds)
 
 while ($true) {
     try {
@@ -440,6 +488,10 @@ while ($true) {
                 $phase = ''
             }
             $noSessionChecks = 0
+            if ($enableAmbientLight -and ((Get-Date) - $lastLightCheck).TotalSeconds -ge $lightCheckIntervalSeconds) {
+                $lastLightCheck = Get-Date
+                Ensure-R1AmbientLight $ep.Ip
+            }
             continue
         }
 

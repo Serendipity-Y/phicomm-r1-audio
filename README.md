@@ -15,7 +15,7 @@
 | 语音唤醒关闭 | 隐藏语音包后喊「小讯小讯」无响应；原厂 AirPlay 新建会话正常；**整机 `adb reboot` 重启后隐藏状态保持、无线 ADB 自动恢复、AirPlay 自动重建**。 | 唤醒无响应为人工实测；会话重建与出声经程序日志和 R1 侧流量计数验证。 |
 | 断流自动恢复 | 手动杀掉程序全部进程后约 **12 秒**重建 AirPlay 会话并继续出声。 | 看门狗恢复计时，实测恢复后实例稳定存活。 |
 | 接收端崩溃自愈 | 模拟 R1 接收端崩溃后 **2~3 秒**自动恢复；连续故障致程序回退耳机时，恢复后约 **17 秒**自动切回 R1；主动切耳机时看门狗完全静默。 | 看门狗 v6 实测计时 + R1 侧 wlan0 流量验证。 |
-| 底灯多色呼吸 | 调用原厂 `/system/bin/lights_test` 轮播灯效 `515 / 510 / 511 / 514`，约 **3.35 秒**切换一色并渐亮渐暗（不改分区，断电后需重开）。 | 实机目视确认换色与呼吸渐变，R1 端单实例脚本守护。 |
+| 底灯多色呼吸 | 调用原厂 `/system/bin/lights_test` 轮播灯效 `515 / 510 / 511 / 514`，约 **3.35 秒**切换一色并渐亮渐暗；支持 **10 分钟无播放自动熄灯、任意设备复播自动重亮**，且由看门狗 v7 在 R1 重启后自动复活。 | R1 端监测 `wlan0` 实时下行流量（播放 ~70–125 KB/s，静音保活 ~2–4 KB/s）；不改分区、不依赖电脑即可独立计时休眠。 |
 
 300 毫秒为 AirPlay 协议锚点，516 毫秒为包含 Windows 采集、网络、R1 机内 AudioFlinger/DAC 与录制设备固定偏差在内的端到端实测值；接收端实现、固件和网络条件会影响具体数值。
 
@@ -86,25 +86,33 @@ adb -s <地址> shell "CLASSPATH=/system/framework/pm.jar app_process /system/bi
 
 注意事项：已在固件 3448 设备上实测 `adb reboot` 整机重启验证通过——该固件 `/system/build.prop` 持久化了 `service.adb.tcp.port=5555` 与 `ro.adb.secure=0`（无屏免 RSA 授权弹窗），重启后无线 ADB 自动恢复、语音包保持 `hidden=true`、接收端自启并自动重建 AirPlay 会话。不同批次或改版固件重启前仍建议先核查 `build.prop`。恢复语音功能时运行 `Restore` 并确认语音进程重新启动。
 
-## 底灯多色呼吸灯控制
+## 底灯多色呼吸灯控制（支持 10 分钟闲置自动熄灯与重启复活）
 
-若希望在关闭原厂语音包后仍保留酷炫的底部 RGB 呼吸灯，可使用仓库中的 [r1-light-control.ps1](r1-light-control.ps1) 与 [r1-color-breathe.sh](r1-color-breathe.sh)（两文件需放在同一目录）。脚本通过无线 ADB 调用原厂 `/system/bin/lights_test`（不写分区、不改系统文件），在设备端 `/data/local/tmp/r1-color-breathe.sh` 以单实例锁后台循环播放原厂渐亮渐暗灯效 `515`、`510`、`511`、`514`（约 3.35 秒换一色）。
+若希望在关闭原厂语音包后仍保留底部 RGB 呼吸灯，并在长期不用时自动关灯，可使用仓库中的 [r1-light-control.ps1](r1-light-control.ps1) 与 [r1-color-breathe.sh](r1-color-breathe.sh)（两文件需放在同一目录）。脚本通过无线 ADB 调用原厂 `/system/bin/lights_test`（不写分区、不改系统文件），在设备端 `/data/local/tmp/r1-color-breathe.sh` 以单实例锁后台循环播放原厂渐亮渐暗灯效 `515`、`510`、`511`、`514`（约 3.35 秒换一色）。
+
+### 智能闲置策略（默认开启）
+
+* **跨设备通用判定**：不能依赖 AirPlay 连接状态或 ALSA 声卡状态（Windows 暂停时 Stream To Speaker 仍会发送静音保活包）。脚本直接在 R1 本地按单调时钟与 64 位无溢出算术监测 `/proc/net/dev` 的 `wlan0` 实时下行流量（真实播放约 `30–125 KB/s`，静音保活仅 `~2–4 KB/s`），因此无论电脑、手机 AirPlay 还是 DLNA 播放都能准确识别。
+* **10 分钟未使用自动熄灯 + 复播自动重亮**：连续 **600 秒（10 分钟）**流量低于 `12 KB/s` 时自动熄灭底灯并进入极低开销待机（`sleeping`）；此后任意设备再次播放音乐，约 **3 秒内**自动重新点亮多色呼吸。
+* **重启自动复活**：由于不刷机无 root，R1 断电或整机重启后设备端底灯进程会退出。配合仓库中的看门狗 **v7**（`$enableAmbientLight = $true`），当电脑端 AirPlay 会话健康时，看门狗每 60 秒限时巡检一次底灯状态——发现进程因重启消失且用户未执行 `-Mode Off` 时，自动通过无线 ADB 补推并拉起脚本；若底灯处于 10 分钟休眠（`sleeping`）或手动关灯（`manual-off`），看门狗绝不干预。
 
 ```powershell
-# 开启多色循环呼吸灯（把 192.0.2.20:5555 换成你的 R1 ADB 地址）
+# 开启多色循环呼吸灯（默认 600 秒无播放自动熄灯、复播自动重亮；把 192.0.2.20:5555 换成你的 R1 地址）
 .\r1-light-control.ps1 -Target 192.0.2.20:5555 -Mode Rainbow
 
-# 查询多色呼吸进程状态
+# 如需禁用闲置熄灯（常亮不休眠），传 -IdleTimeoutSeconds 0；也可自定义秒数与流量阈值
+.\r1-light-control.ps1 -Target 192.0.2.20:5555 -Mode Rainbow -IdleTimeoutSeconds 0
+.\r1-light-control.ps1 -Target 192.0.2.20:5555 -Mode Rainbow -IdleTimeoutSeconds 600 -IdleThresholdKBps 12
+
+# 查询多色呼吸状态（含 PID、lit / idle-off 状态、已闲置秒数、实时流量）
 .\r1-light-control.ps1 -Target 192.0.2.20:5555 -Mode RainbowStatus
 
-# 其他单色/预设模式：单色呼吸 / 常亮蓝 / 演示测试 / 关闭底灯
+# 其他模式：单色呼吸 / 常亮蓝 / 演示测试 / 手动关闭（手动关闭后看门狗不会自动重开）
 .\r1-light-control.ps1 -Target 192.0.2.20:5555 -Mode Breathe
 .\r1-light-control.ps1 -Target 192.0.2.20:5555 -Mode Steady
 .\r1-light-control.ps1 -Target 192.0.2.20:5555 -Mode Test -Seconds 15
 .\r1-light-control.ps1 -Target 192.0.2.20:5555 -Mode Off
 ```
-
-说明：多色呼吸脚本驻留在 `/data/local/tmp` 并在内存中运行，R1 断电或整机重启后需重新执行一次 `-Mode Rainbow` 开启。
 
 ## 备选：DLNA 兼容层
 
@@ -165,7 +173,7 @@ Stream To Speaker 0.2.0 在本设备上实测有三类稳定性问题：
 
 ### 部署
 
-把仓库中的 [r1-audio-watchdog.ps1](r1-audio-watchdog.ps1) 和 [set-default-audio.py](set-default-audio.py) 放到同一目录（例如 `D:\Stream To Speaker\scripts\`），按需把脚本里的 `$defaultR1Ip` 改为你的 R1 地址、`$playerArgs` 里的扬声器名称改为你的名称。
+把仓库中的 [r1-audio-watchdog.ps1](r1-audio-watchdog.ps1)、[set-default-audio.py](set-default-audio.py)、[r1-light-control.ps1](r1-light-control.ps1) 和 [r1-color-breathe.sh](r1-color-breathe.sh) 放到同一目录（例如 `D:\Stream To Speaker\scripts\`），按需把看门狗脚本里的 `$defaultR1Ip` 改为你的 R1 地址、`$playerArgs` 里的扬声器名称改为你的名称（不需要底灯联动时可将 `$enableAmbientLight` 设为 `$false`）。
 
 用任务计划程序创建「登录时」触发的任务（只限当前用户会话），允许失败后每 1 分钟重启（上限 999 次）且无执行时限，这样看门狗自身异常也能被调度器拉起。可在 PowerShell 中一键注册与本机一致的守护任务：
 
