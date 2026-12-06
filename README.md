@@ -1,38 +1,54 @@
 # 斐讯 R1 的 Windows 投音与延迟测试
 
-在 Windows 上通过 Stream To Speaker 把系统声音投到斐讯 R1。AirPlay 适合追求较低延迟的场景，DLNA 兼容层用于仍需使用 DLNA 的情况。附带一个离线页面，用手机录像估算从屏幕发出同步信号到音响出声的时间。若只想把 R1 当纯外放使用，还可以用应用层方法关闭「小讯小讯」语音唤醒（可随时回退），并部署一个看门狗：断流约 12 秒内自动恢复，R1 接收端崩溃后也能在约 16 秒内自愈，且在你主动切到耳机时不会抢回声音。
+在 Windows 上通过 Stream To Speaker 把系统声音投到斐讯 R1。AirPlay 适合追求较低延迟的场景，DLNA 兼容层用于仍需使用 DLNA 的情况。附带一个离线页面，用手机录像估算从屏幕发出同步信号到音响出声的时间。若只想把 R1 当纯外放使用，还可以用应用层方法关闭「小讯小讯」语音唤醒（跨重启保留、可随时回退）、开启底灯多色呼吸灯效，并部署一个看门狗：断流约 12 秒内自动恢复，R1 接收端崩溃后 2~3 秒内自愈，程序回退耳机后可自动拉回 R1，且在你主动切到耳机时绝不抢回声音。
 
 ## 实测效果
 
-以下结果来自一台斐讯 R1、Windows 和 Stream To Speaker 0.2.0 的组合。
+以下结果来自一台斐讯 R1（固件 3448）、Windows 10 和 Stream To Speaker 0.2.0 的组合。
 
 | 方案 | 观察结果 | 测量口径 |
 | --- | --- | --- |
-| AirPlay 低延迟 | **300 毫秒**缓冲，R1 握手报告下限 **250 毫秒**。R1 实际发出了测试音。试听音乐并对照歌词时，未察觉明显的出声延迟或歌词错位。 | 300 毫秒来自有效会话的 AirPlay 同步日志。歌词对照是单一环境下的主观试听，端到端出声延迟尚无声学测量结果。 |
+| AirPlay 低延迟（推荐） | **300 毫秒**缓冲为最优解（R1 握手报告硬下限 **250 毫秒**）。真 4K 60 fps 实测端到端声学延迟约 **516 毫秒**（`300 / 275 / 250 ms` 分别为 `515.8 / 530.9 / 532.8 ms`）；试听音乐对照歌词无明显错位。 | 手机 60 fps 原视频（未压缩）逐组取扫频匹配滤波起点减首个白屏帧中位数；试探 150 ms 会被 R1 的 `RECORD 11025` 夹回 250 ms。 |
 | 原版 DLNA | 两次事件订阅各超时约 10 秒，实时 WAV 播放仍可能无声。 | Stream 日志和 R1 的实际 HTTP 响应。 |
 | 兼容层 DLNA | R1 实际出声。一次对照测试中，两项订阅均在 1 秒内完成。连续播放时观察到约 **20 秒**落后。 | 20 秒取自取流经过时间与 R1 播放位置的差值。取样时设备处于连续播放状态。 |
-| 手机闪屏测量 | 测试页发出四组闪光和提示音，可用于估算实际延迟。 | 同一段原视频中，逐组比较首个白屏帧与声音起点。 |
-| 语音唤醒关闭 | 隐藏语音包后喊「小讯小讯」无响应；原厂 AirPlay 新建会话正常，音乐实际出声。 | 唤醒无响应为人工实测；会话重建与出声经程序日志和 R1 侧流量计数验证。 |
+| 手机闪屏测量 | 测试页发出四组闪光和 850→1450 Hz 扫频提示音，用于估算端到端延迟。 | 同一段 60 fps 未压缩原视频中，按原始音视频时间戳逐组比较声音起点与首个白屏帧。 |
+| 语音唤醒关闭 | 隐藏语音包后喊「小讯小讯」无响应；原厂 AirPlay 新建会话正常；**整机 `adb reboot` 重启后隐藏状态保持、无线 ADB 自动恢复、AirPlay 自动重建**。 | 唤醒无响应为人工实测；会话重建与出声经程序日志和 R1 侧流量计数验证。 |
 | 断流自动恢复 | 手动杀掉程序全部进程后约 **12 秒**重建 AirPlay 会话并继续出声。 | 看门狗恢复计时，实测恢复后实例稳定存活。 |
-| 接收端崩溃自愈 | 模拟 R1 接收端崩溃后 **16 秒**自动恢复，音频未回退到耳机。主动切到耳机时看门狗不抢回声音。 | 看门狗计时 + R1 侧 wlan0 流量计数（125 KB/s）。 |
+| 接收端崩溃自愈 | 模拟 R1 接收端崩溃后 **2~3 秒**自动恢复；连续故障致程序回退耳机时，恢复后约 **17 秒**自动切回 R1；主动切耳机时看门狗完全静默。 | 看门狗 v6 实测计时 + R1 侧 wlan0 流量验证。 |
+| 底灯多色呼吸 | 调用原厂 `/system/bin/lights_test` 轮播灯效 `515 / 510 / 511 / 514`，约 **3.35 秒**切换一色并渐亮渐暗（不改分区，断电后需重开）。 | 实机目视确认换色与呼吸渐变，R1 端单实例脚本守护。 |
 
-300 毫秒和 20 秒分别来自协议设定和播放器进度，不能用来计算端到端延迟的降幅。接收端实现、固件和网络条件会影响结果。
+300 毫秒为 AirPlay 协议锚点，516 毫秒为包含 Windows 采集、网络、R1 机内 AudioFlinger/DAC 与录制设备固定偏差在内的端到端实测值；接收端实现、固件和网络条件会影响具体数值。
 
 ## 推荐设置：AirPlay
 
-1. 从 [Stream To Speaker 官方发布页](https://github.com/Mihonarium/StreamToSpeaker/releases) 安装 Windows 版本。R1 和电脑连接到同一个局域网，R1 的 AirPlay 接收服务要开启。
-2. 在 Stream 中选中 R1 的 AirPlay 条目。示例名称是 `Airplay-r1`。在该扬声器的传输方式中选 **Less delay**，起始值设为 **300 ms**。设定过低造成断音时，可以适当调高后重新连接。 [Stream 的延迟说明](https://github.com/Mihonarium/StreamToSpeaker/blob/v0.2.0/TECHNICAL.md#delay)
-3. 将电脑的输出切到 Stream To Speaker，播放一段内容确认音源来自 R1。
+1. 从 [Stream To Speaker 官方发布页](https://github.com/Mihonarium/StreamToSpeaker/releases) 安装 Windows 版本（本方案基于 `0.2.0` 验证）。R1 和电脑连接到同一个局域网，R1 的 AirPlay 接收服务保持开启。
+2. 在 Stream 中选中 R1 的 AirPlay 条目（示例名称 `Airplay-r1`）。在该扬声器的传输方式中选 **Less delay**，保持默认 **300 ms**（即 `delay_choice = "short"`，不设负偏移）。实测把缓冲继续压到 275 / 250 ms 不会降低端到端延迟，反而削减抗 Wi-Fi 抖动余量；设定低于 250 ms 时会被 R1 协议下限强制弹回。 [Stream 的延迟说明](https://github.com/Mihonarium/StreamToSpeaker/blob/v0.2.0/TECHNICAL.md#delay)
+3. 将电脑的输出切到 Stream To Speaker，播放一段音频确认音源来自 R1。
+4. （可选调音）默认保持原声直出即可。如需微调听感，点击托盘图标 → `Airplay-r1` 右侧齿轮 → **Tone controls** / **More tone controls...**，软件已内置发送端 10 段均衡器、常用预设（如 `Small speaker`、`Bass cut`、`Voice`）和 `Automatic headroom` 防爆音余量，对 R1 直接生效，无需额外安装 Equalizer APO。
 
 ### 登录时自动连接
 
-可以用 Windows 任务计划程序为当前用户添加一个**登录时**触发器，延迟 30 秒，让 WLAN 先连接。任务设为只在用户登录时运行。操作选择 Stream 的可执行文件，参数如下。将扬声器名称换成这台电脑上实际显示的名称。
+用 Windows 任务计划程序为当前用户添加一个**登录时**触发器，延迟 30 秒让 WLAN 先就绪，启动参数如下（把 `Airplay-r1` 换成你电脑上实际显示的扬声器名称）：
 
 ```text
 --startup --player "Airplay-r1" --no-discovery --no-sendspin
 ```
 
-创建后手动运行一次任务，确认能连上 R1。若之前已启用 Stream 自身的登录启动，关闭旧启动项以免实例冲突。自动连接期间，电脑的声音会切到 R1。 [Windows 登录触发器文档](https://learn.microsoft.com/en-us/windows/win32/taskschd/logontrigger-delay)
+也可以在 PowerShell 中一键注册与本机完全一致的登录任务（将 `$streamExe` 改为你的实际安装路径）：
+
+```powershell
+$streamExe = 'D:\Stream To Speaker\stream-to-speaker.exe'
+$action    = New-ScheduledTaskAction -Execute $streamExe `
+    -Argument '--startup --player "Airplay-r1" --no-discovery --no-sendspin' `
+    -WorkingDirectory (Split-Path $streamExe)
+$trigger   = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$trigger.Delay = 'PT30S'
+$settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName 'Phicomm R1 Audio' -Action $action -Trigger $trigger -Settings $settings -Force
+```
+
+创建后手动运行一次 `Start-ScheduledTask 'Phicomm R1 Audio'` 确认能连上 R1。若之前已启用 Stream 自身的登录启动，关闭旧启动项以免实例冲突。自动连接期间，电脑的声音会切到 R1。 [Windows 登录触发器文档](https://learn.microsoft.com/en-us/windows/win32/taskschd/logontrigger-delay)
 
 ## 关闭语音唤醒（保留 AirPlay 投音）
 
@@ -68,7 +84,27 @@ adb -s <地址> shell "CLASSPATH=/system/framework/pm.jar app_process /system/bi
 * AirPlay 播放、新建会话、断开重连均正常（已实测出声并核对流量）。
 * 隐藏状态写入包管理器设置，**跨音箱重启保留**。
 
-注意事项：音箱整机断电重启后，无线 ADB 是否自动恢复未在本设备上验证过，重启前先确认这一点。恢复语音功能时运行 `Restore` 并确认语音进程重新启动。
+注意事项：已在固件 3448 设备上实测 `adb reboot` 整机重启验证通过——该固件 `/system/build.prop` 持久化了 `service.adb.tcp.port=5555` 与 `ro.adb.secure=0`（无屏免 RSA 授权弹窗），重启后无线 ADB 自动恢复、语音包保持 `hidden=true`、接收端自启并自动重建 AirPlay 会话。不同批次或改版固件重启前仍建议先核查 `build.prop`。恢复语音功能时运行 `Restore` 并确认语音进程重新启动。
+
+## 底灯多色呼吸灯控制
+
+若希望在关闭原厂语音包后仍保留酷炫的底部 RGB 呼吸灯，可使用仓库中的 [r1-light-control.ps1](r1-light-control.ps1) 与 [r1-color-breathe.sh](r1-color-breathe.sh)（两文件需放在同一目录）。脚本通过无线 ADB 调用原厂 `/system/bin/lights_test`（不写分区、不改系统文件），在设备端 `/data/local/tmp/r1-color-breathe.sh` 以单实例锁后台循环播放原厂渐亮渐暗灯效 `515`、`510`、`511`、`514`（约 3.35 秒换一色）。
+
+```powershell
+# 开启多色循环呼吸灯（把 192.0.2.20:5555 换成你的 R1 ADB 地址）
+.\r1-light-control.ps1 -Target 192.0.2.20:5555 -Mode Rainbow
+
+# 查询多色呼吸进程状态
+.\r1-light-control.ps1 -Target 192.0.2.20:5555 -Mode RainbowStatus
+
+# 其他单色/预设模式：单色呼吸 / 常亮蓝 / 演示测试 / 关闭底灯
+.\r1-light-control.ps1 -Target 192.0.2.20:5555 -Mode Breathe
+.\r1-light-control.ps1 -Target 192.0.2.20:5555 -Mode Steady
+.\r1-light-control.ps1 -Target 192.0.2.20:5555 -Mode Test -Seconds 15
+.\r1-light-control.ps1 -Target 192.0.2.20:5555 -Mode Off
+```
+
+说明：多色呼吸脚本驻留在 `/data/local/tmp` 并在内存中运行，R1 断电或整机重启后需重新执行一次 `-Mode Rainbow` 开启。
 
 ## 备选：DLNA 兼容层
 
@@ -88,7 +124,8 @@ Stream To Speaker 0.2.0 在本设备上实测有三类稳定性问题：
 
 1. **静默退出**——进程无日志、无崩溃事件直接消失，内置守护不可靠；
 2. **切换默认输出（如插拔耳机）时崩溃**——退出码 0xC0000005 访问违例、0xC0000374 堆损坏，其内置守护随即记录「giving up」并留下残骸进程；
-3. **只在观察到默认输出变化时才发起 AirPlay 握手**——若启动时输出已经是 Stream 虚拟端点，它会一直卡在 `found ...; connecting` 而不发送 RTSP（接收端能看到 TCP 连接建立并分配端口，但收不到 OPTIONS，表现为 52244 上出现大量 TimeWait）。
+3. **只在观察到默认输出变化时才发起 AirPlay 握手**——若启动时输出已经是 Stream 虚拟端点，它会一直卡在 `found ...; connecting` 而不发送 RTSP（接收端能看到 TCP 连接建立并分配端口，但收不到 OPTIONS，表现为 52244 上出现大量 TimeWait）；
+4. **连不上 R1 时把 Windows 默认输出改回别的设备**——接收端崩溃后声音落到耳机，而且它之后不再自己发起握手。
 
 仓库中的 [r1-audio-watchdog.ps1](r1-audio-watchdog.ps1) 是一个独立看门狗，配合 [set-default-audio.py](set-default-audio.py) 工作。
 
@@ -99,10 +136,11 @@ Stream To Speaker 0.2.0 在本设备上实测有三类稳定性问题：
 | 观察到的情况 | 动作 |
 | --- | --- |
 | 存在到 R1 RTSP 端口的已建立 TCP 连接 | 健康，不动作 |
-| 无连接，且 R1 端口**不可达** | 判定接收端故障，通过无线 ADB 拉起（60 秒冷却） |
+| 无连接，且 R1 端口**不可达** | 判定接收端故障，通过无线 ADB 拉起（20 秒冷却） |
 | 无连接，端口可达，用户**不在** R1 | **完全静默**：不唤醒、不重启。仅当程序已死才重启，并在启动后把输出恢复为用户原设备 |
-| 无连接，端口可达，用户在 R1，程序已死 | 重启 Stream |
-| 无连接，端口可达，用户在 R1，程序存活 | 先切换一次输出把它唤醒（最多 2 次），仍无效再重启 |
+| 同上，但程序日志显示输出是**程序自己**从 R1 挪走的 | 记下来；接收端恢复后，若输出仍停在它挪去的那台设备上，切回 R1 |
+| 无连接，端口可达，用户在 R1，程序已死 | 重启 Stream，启动后仍无会话再切换一次输出 |
+| 无连接，端口可达，用户在 R1，程序存活 | 先切换一次输出（约 2 秒见效），一轮（6~8 秒）没恢复就重启，重启后仍无会话再切换一次，然后按 60 秒冷却重试 |
 
 **「用户在 R1」的定义**：Console 与 Multimedia 两个角色都指向 Stream 虚拟端点。这两个角色承载播放音频；Communications 常被通话类软件单独控制，不作为判断依据。
 
@@ -110,29 +148,42 @@ Stream To Speaker 0.2.0 在本设备上实测有三类稳定性问题：
 
 * **R1 地址与 RTSP 端口不写死**，从程序日志的 `session up … (RTSP)` 行解析，接收端重启换端口也能跟上。
 * **当前输出直接读 Windows**（`set-default-audio.py --get-all`），不依赖程序日志——程序不记录输出变化时，日志里最后一条记录会过期，早期版本因此会在输出其实在 R1 时误判为「用户切了耳机」而永久让路。
-* **绝不抢走你正在用的设备**。Stream To Speaker 启动时必定把 Windows 默认输出指向自己的虚拟端点，所以「重启程序」这个动作本身就可能把耳机抢走。看门狗因此只在确认你就在 R1 时才自愈；你用耳机时它保持静默，程序死了才会重启，并且**重启后立刻把 Console 与 Multimedia 恢复为你的设备**。读不到输出状态时同样静默——宁可不自愈也不猜。
-* **唤醒机制**：针对上面第 3 类问题，恢复顺序必须是「先启动程序、再切换输出」，反之无效。唤醒只在用户本来就在 R1 时执行。
-* Stream To Speaker 的安装路径自动探测（默认 Program Files 与 D:\ 盘均会尝试）；Stream 虚拟端点 GUID 按名称自动探测。需要按你的设备改的只有 `$playerArgs` 中的扬声器名称。
+* **绝不抢走你正在用的设备**。Stream To Speaker 启动时必定把 Windows 默认输出指向自己的虚拟端点，所以「重启程序」这个动作本身就可能把耳机抢走。看门狗因此只在确认你就在 R1 时才自愈；你用耳机时它保持静默，程序死了才会重启，并且**重启后立刻把 Console 与 Multimedia 恢复为你的设备**（程序一接管输出就恢复，通常不到 1 秒）。读不到输出状态时同样静默——宁可不自愈也不猜。
+* **程序把声音挪走后拉回来**。Stream To Speaker 只在日志里记录它自己改默认输出的动作（`Windows' output is now {…} for [Console, Multimedia]`），你手动切换时这行之前紧跟着 `giving the sound back`。据此可以区分两者：程序连不上 R1 而回退到耳机时，看门狗会记下这件事，等接收端恢复后把输出切回 R1，会话随之重建。为了不抢耳机，这条还有一道保险——看门狗必须先见过你在 R1 上（会话正常或读到输出在 R1）才会拉回；你本来就在耳机上时一律不动。
+* **唤醒机制**：针对上面第 3 类问题，恢复顺序必须是「先启动程序、再切换输出」，反之无效。唤醒只在用户本来就在 R1 时执行，并且只切换 Console 与 Multimedia，不改 Communications。
+* Stream To Speaker 的安装路径自动探测（默认 Program Files 与 D:\ 盘均会尝试）；Stream 虚拟端点 GUID 按名称自动探测，之后每分钟复查一次（驱动重装后 GUID 会变）。需要按你的设备改的只有 `$playerArgs` 中的扬声器名称和作为回退用的 `$defaultR1Ip`。
 
 ### 实测结果
 
 * 手动杀掉全部进程后约 **12 秒**恢复会话（典型 12~15 秒，最坏约 20 秒）。
-* 模拟 R1 接收端崩溃（`am force-stop com.droidlogic.mediacenter`）后 **16 秒**自动恢复，音频未回退到耳机。
-* 切回 R1 虚拟扬声器后 **2 秒**内重建会话。
-* **戴着耳机时程序崩溃**：看门狗重启程序后把输出恢复为耳机，三个角色均未被抢走（从判定到恢复完成约 10 秒）。
+* 模拟 R1 接收端崩溃（`am force-stop com.droidlogic.mediacenter`）后 **2~3 秒**自动恢复，音频未回退到耳机。
+* **接收端持续不可用 10 秒**（连续强停）：程序把声音回退到耳机，接收端恢复后看门狗自动把三个角色切回 R1，会话重建——声音在耳机上停留约 **17 秒**，全程无人工干预。
+* **戴着耳机时程序崩溃**：看门狗重启程序，播放角色在 R1 上只停留**不到 1 秒**就被恢复为耳机，三个角色均未被抢走（早期版本约 10 秒）。
 * **戴着耳机且程序正常**：观察 45 秒，看门狗零动作。
+* 切回 R1 虚拟扬声器后 **2 秒**内重建会话。
+* 把 Communications 单独设在耳机上执行 `--wake`：Console/Multimedia 切走再切回并重建会话，Communications 全程不动。
 
 ### 部署
 
-用任务计划程序创建「登录时」触发的任务（只限当前用户会话），操作为：
+把仓库中的 [r1-audio-watchdog.ps1](r1-audio-watchdog.ps1) 和 [set-default-audio.py](set-default-audio.py) 放到同一目录（例如 `D:\Stream To Speaker\scripts\`），按需把脚本里的 `$defaultR1Ip` 改为你的 R1 地址、`$playerArgs` 里的扬声器名称改为你的名称。
+
+用任务计划程序创建「登录时」触发的任务（只限当前用户会话），允许失败后每 1 分钟重启（上限 999 次）且无执行时限，这样看门狗自身异常也能被调度器拉起。可在 PowerShell 中一键注册与本机一致的守护任务：
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "<r1-audio-watchdog.ps1 的完整路径>"
+$watchdog = 'D:\Stream To Speaker\scripts\r1-audio-watchdog.ps1'
+$action   = New-ScheduledTaskAction -Execute 'powershell.exe' `
+    -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$watchdog`""
+$trigger  = New-ScheduledTaskTrigger -AtLogOn
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
+    -RestartInterval (New-TimeSpan -Minutes 1) -RestartCount 999
+Register-ScheduledTask -TaskName 'R1 Audio Watchdog' -Action $action -Trigger $trigger -Settings $settings -Force
+Start-ScheduledTask 'R1 Audio Watchdog'
 ```
 
-任务设置建议允许失败后每 1 分钟重启（上限 999 次）且无执行时限，这样看门狗自身异常也能被调度器拉起。动作日志在 `%LOCALAPPDATA%\StreamToSpeaker\watchdog.log`。
+动作日志在 `%LOCALAPPDATA%\StreamToSpeaker\watchdog.log`。**排查时不要用会持续读取该日志的脚本去盯它**：日志文件被别的进程反复读取期间，看门狗的写入会失败（它会把这些行留在内存里，下一次写日志时补上，但你会晚看到）。直接看文件、或停掉任务再看即可。
 
-看门狗依赖 Python 3（调用 `set-default-audio.py`）与 platform-tools（`adb`，用于接收端恢复）。缺少任一项时看门狗仍会运行，只是对应能力被禁用并写入日志。**脚本含中文注释，请保持 UTF-8 BOM 编码**——PowerShell 5.1 会把无 BOM 的 UTF-8 中文按 GBK 读取，某些字符的字节组合会被误解为 `{}` 或引号，导致解析失败。
+看门狗依赖 Python 3（调用 `set-default-audio.py`）与 platform-tools（`adb`，用于接收端恢复）。缺少任一项时看门狗仍会运行，只是对应能力被禁用并写入日志。adb 命令都带时限（R1 断电时 `adb connect` 会阻塞约 20 秒，否则会拖住整个循环）。**脚本含中文注释，请保持 UTF-8 BOM 编码**——PowerShell 5.1 会把无 BOM 的 UTF-8 中文按 GBK 读取，某些字符的字节组合会被误解为 `{}` 或引号，导致解析失败。
 
 ## 故障排查
 
@@ -140,10 +191,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "<r1
 
 * **测试音频无声且程序随即消失**：用**单声道或非 44.1 kHz 立体声**的 WAV 触发播放会让 Stream 静默退出（测试音频务必用 44.1 kHz 立体声）。
 * **切换输出设备时程序崩溃并弹「stopped because of an error」**：实测切换默认输出（如插拔耳机）可触发 0xC0000005 / 0xC0000374 崩溃，且其内置守护可能就此「giving up」不再拉起。部署上面的看门狗即可自动恢复；崩溃弹窗可点 Close 关闭。
-* **没动任何设置，声音却「自动切到耳机」，手动切回过一会又变回耳机**：这不是切换问题，而是 R1 接收端崩溃的连锁反应。`com.droidlogic.mediacenter` 在 ART 垃圾回收中发生 native crash（`SIGSEGV in MarkSweep::MarkRootsCheckpoint`，属 Android 5.1 的 GC 缺陷，与隐藏语音包无关）后，Android 对连续崩溃 2 次的 Service 记录 `crashed 2 times, stopping` 并**不再重启它**，RAOP 端口随之永久消失，Stream 的重连全部被拒（`os error 10061`），音频只能回退到物理耳机。手动切回 R1 会立刻再次失败，所以表现为「反复跳回耳机」。看门狗 v3 会探测端口可达性并通过 ADB 拉起接收端（实测 16 秒恢复）。
+* **没动任何设置，声音却「自动切到耳机」，手动切回过一会又变回耳机**：这不是切换问题，而是 R1 接收端崩溃的连锁反应。`com.droidlogic.mediacenter` 在 ART 垃圾回收中发生 native crash（`SIGSEGV in MarkSweep::MarkRootsCheckpoint`，属 Android 5.1 的 GC 缺陷，与隐藏语音包无关）后，Android 对连续崩溃 2 次的 Service 记录 `crashed 2 times, stopping` 并**不再重启它**，RAOP 端口随之永久消失，Stream 的重连全部被拒（`os error 10061`），音频只能回退到物理耳机。手动切回 R1 会立刻再次失败，所以表现为「反复跳回耳机」。看门狗会探测端口可达性并通过 ADB 拉起接收端（实测 2~3 秒恢复）；接收端恢复后，它会识别出输出是程序自己挪走的，并把声音切回 R1，不需要你手动切。
+* **声音在 R1 上、程序也在跑，却没有声音**：多数是上面第 3 类问题（卡在 `connecting`）。看门狗会先切换一次输出，一轮没恢复就重启程序，重启后仍无会话再切换一次。依据是一次 124 秒的中断记录：会话被程序拆除后，+11 秒和 +39 秒的两次切换都没生效，重启程序后的切换才生效，所以切换一次无效就不该再等第二次。这种状态无法按需复现（两天日志里只出现过一次，30 分钟节点上守候复现失败），这条流程只能按现有证据设计。
 * **戴着耳机时声音突然跑到 R1 音响**：若看门狗日志里出现 `restarting stream-to-speaker`，那是它造成的。Stream To Speaker 启动时必定把 Windows 默认输出指向自己的虚拟端点，因此「重启程序」本身就可能抢走耳机；早期版本的看门狗在「程序不在运行」时无条件重启，没有检查你正在用什么设备，也没有在重启后恢复输出。v4 已修复：用户不在 R1 时看门狗完全静默，程序死了才重启并立刻把 Console 与 Multimedia 恢复为你的设备。
 * **接收端崩溃后不会自愈，只能从外部拉起**：`.airplay.AirPlayService` 未导出，shell 直接 `am startservice` 会报 `Requires permission not exported from uid 10009`。可行的方式是 `am start -n com.droidlogic.mediacenter/.MediaCenterActivity`，它会重新绑定 AirPlay/DLNA/daemon 全部服务。看门狗用的就是这条命令。
-* **程序启动后一直卡在 `found ...; connecting`，R1 完全没有声音**：这是 Stream To Speaker 0.2.0 的行为——它只在观察到 Windows 默认输出**发生变化**时才发起 AirPlay 握手。若启动时输出已经是 Stream 虚拟端点，它不会发送 RTSP。解决办法是把输出切到别的设备再切回（`set-default-audio.py --wake`），看门狗在检测到「输出在 R1 却无会话」时会自动执行这一步。
+* **程序启动后一直卡在 `found ...; connecting`，R1 完全没有声音**：这是 Stream To Speaker 0.2.0 的两类行为——一是它只在观察到 Windows 默认输出**发生变化**或收到**非静音的 44.1 kHz 立体声音频流**（`driver: stream start`）时才发起 AirPlay 握手（纯零静音音频不会触发）。若启动时输出已经是 Stream 虚拟端点且当前无音乐播放，它会保持等待；播放正常音频或把输出切到别的设备再切回（`set-default-audio.py --wake`）即可在约 0.3~2 秒内建连，看门狗在检测到「输出在 R1 却无会话」时也会自动唤醒。
 * **用 COM 设置默认音频设备时报 `E_NOINTERFACE (0x80004002)`**：网上广泛流传的 IPolicyConfig IID `{f8679f50-850a-41cf-bc95-28508e9f9f31}` 是错的，在 Windows 10 22H2 (build 19045) 上必然失败。正确值是 `{f8679f50-850a-41cf-9c72-430f290290c8}`；CLSID `{870af99c-171d-4f9e-af0d-e63df40c2bc9}` 无误（用 IUnknown 查询可验证 CLSID 是否有效）。另外必须先 `CoInitialize`，否则报 `CO_E_NOTINITIALIZED (0x800401F0)`。
 * **Windows 明明在渲染、R1 却无声且流量只有静音水平**：采集侧卡死。重启 Windows 音频服务再重启 Stream 实例可恢复：
 
@@ -157,9 +209,20 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "<r1
 ## 用手机实测出声延迟
 
 1. 双击 [latency-test.html](latency-test.html)，在电脑的 Edge 或 Chrome 打开。
-2. 手机靠近 R1，用普通视频模式以 60 帧/秒拍到电脑屏幕和 R1 的声音。把闪光区完整置于画面内。
-3. 点「开始测试」，录完四次闪光和提示音。用能查看视频帧和音轨波形的编辑器打开原片，逐组取音频起点时间减去首个白屏帧时间，再取中位数。
-4. 记录每组差值和录像帧率。60 帧/秒时一帧约 16.7 毫秒，摄像头同步、屏幕刷新和麦克风到 R1 的距离也会带来误差。
+2. 手机靠近 R1，用普通视频模式以 **60 帧/秒**拍到电脑屏幕和 R1 的声音。把闪光区完整置于画面内。
+3. 点「开始测试」，录完四次闪光和提示音。**把视频传到电脑时务必使用无压缩原文件传输**（实测压缩传输工具会把 60 fps HEVC 压成 30 fps H.264 并引入约 30 ms 的帧时间戳偏移）。
+4. 用能查看原始音视频帧时间戳的工具（如 `ffprobe` + `ffmpeg -af ashowinfo` 校验 AAC edit-list 裁切后的音频首帧 PTS）打开原片，逐组取音频起点减去首个白屏帧时间，再取中位数和范围。60 帧/秒时单帧约 16.7 毫秒，摄像头滚动快门、屏幕刷新和麦克风距离也会引入固定偏差。
+
+### 本机真 4K 60 fps 实测参考（Stream To Speaker 0.2.0 → 固件 3448）
+
+| 配置同步锚点 (`sync anchor`) | 窄带起点 − 首帧白闪（中位数 / 范围） | 扫频匹配滤波 − 首帧白闪（中位数 / 范围） | 结论 |
+| --- | --- | --- | --- |
+| **`300 ms`** (`13230` 采样，默认 `short`) | `529.1 ms`（`494.8–536.3`，稳态后三组 `527.8–536.3`） | **`515.8 ms`**（`492.5–522.5`） | **推荐锁定**，最稳且不慢于低档 |
+| **`275 ms`** (`12127` 采样，`delay_change_ms=-25`) | `547.3 ms`（`543.7–553.6`） | **`530.9 ms`**（`526.1–537.6`） | 无延迟收益 |
+| **`250 ms`** (`11025` 采样，`delay_change_ms=-50`) | `534.9 ms`（`533.7–535.6`） | **`532.8 ms`**（`532.0–533.6`） | R1 协议硬下限，无延迟收益 |
+| **`150 ms`**（尝试 `delay_change_ms=-150`） | 未放行 | 未放行 | R1 `RECORD Audio-Latency: 11025` 强制夹死在 250 ms，软件延迟引擎 1.5 秒后自动弹回 `-50 ms` 并重连 |
+
+因此，在保留 R1 原厂固件与无线 AirPlay 路径下，保持 **Less delay / 300 ms** 即可达到该链路的实测最佳延迟表现。
 
 ## 许可
 
