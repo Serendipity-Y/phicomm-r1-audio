@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.pyo
+*.bak
+*.bak-*
+*.log
+r1-voice-before.json

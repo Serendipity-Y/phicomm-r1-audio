@@ -1,4 +1,4 @@
-﻿# R1 音频看门狗 v4 —— 让 Windows -> R1 的 AirPlay 声音流持续在线
+﻿# R1 音频看门狗 v6 —— 让 Windows -> R1 的 AirPlay 声音流持续在线
 #
 # 背景：Stream To Speaker 0.2.0 存在四类问题：
 # 1) 静默退出 bug（进程无日志、无崩溃事件直接消失）；
@@ -27,17 +27,45 @@
 # - 读不到输出状态时同样静默——宁可不自愈也不猜，猜测正是抢耳机的原因。
 # - R1 接收端恢复始终执行：它只影响 R1 设备，不会改变用户在 Windows 上听到的设备。
 #
+# v5（2026-12-05）：
+# - --wake 只切换 Console/Multimedia 两个 role（改在 set-default-audio.py 里），不再
+#   改写 Communications——v4 只修了判定，唤醒仍会把通信设备一起切到 R1。
+# - Stream 端点 GUID 每分钟按名称重新探测：驱动晚于看门狗加载、或驱动重装导致 GUID
+#   变化时，v4 会一直认为「用户不在 R1」并永久静默。
+# - 用户在别的设备上时重启程序：轮询到程序真正接管输出后立即恢复（原来固定等 8 秒），
+#   用户听错设备的时间从约 8 秒缩到约 2 秒。
+# - 程序已死时的重启在两个分支都遵守 60 秒冷却，程序一启动就崩时不会每 6 秒重启。
+# - adb 命令限时执行：R1 断电时 adb connect 会阻塞约 21 秒，会拖住整个循环。
+#
+# v6（2026-12-05）：
+# - 程序连不上 R1 时会把 Windows 默认输出改回别的设备（实测接收端崩溃后声音落到
+#   耳机）。v4 把它当成用户自己的选择而永久静默，只能手动切回。v6 认这种回退：
+#   程序只记录它自己改默认输出的动作，每条「Windows' output is now {别的设备} for
+#   [Console, Multimedia]」都是程序把声音挪走了（连不上、会话中断、程序退出时交还
+#   都有）；用户自己切走时，这行之前 0.1 秒内必有一行「giving the sound back」。
+#   仅凭日志还不够安全：看门狗必须先见过用户在 R1 上（会话正常，或读到输出在 R1），
+#   才会在接收端恢复后把 Console/Multimedia 切回 R1。用户本来就在耳机上时一律不动，
+#   即使日志里出现挪走的记录（例如程序启动时把声音交还给耳机）。
+# - 「程序活着、输出在 R1、却无会话」时恢复更快：v5 要切换两次（约 60 秒）才重启；
+#   v6 切换一次 8 秒内没生效就重启，重启后仍无会话再切换一次。依据是 12-05 10:44
+#   那次 124 秒的中断：会话被程序拆除后 +11 秒、+39 秒的切换都无效，重启程序后的
+#   切换才生效。该状态无法按需复现，这条流程只能按现有证据设计。
+#
 # 判定逻辑（每 6 秒一轮）：
 # - 存在到 R1 RTSP 端口的已建立 TCP 连接 = 健康，不动作。RTSP 端口与 R1 地址
 #   从程序日志的最近一条「session up … (RTSP)」行解析（接收端重启后可能换端口），
 #   尚无会话记录时回退到默认值。
 # - 无连接 + R1 端口不可达 = R1 接收端故障（com.droidlogic.mediacenter 崩溃后
 #   Android 记录 "Service crashed 2 times, stopping" 不再重启它，RAOP 端口永久消失，
-#   表现为重连全部 os error 10061）：通过无线 ADB 拉起接收端，60 秒冷却。
-# - 无连接 + 端口可达 + 用户不在 R1 = 静默；仅当程序已死才重启并恢复输出。
-# - 无连接 + 端口可达 + 用户在 R1 + 程序已死（或只剩 watcher 残骸）：重启程序。
-# - 无连接 + 端口可达 + 用户在 R1 + 程序存活：多半卡在 "connecting"，先切换一次
-#   输出把它唤醒（最多 2 次），仍无效再重启。
+#   表现为重连全部 os error 10061）：通过无线 ADB 拉起接收端，20 秒冷却（一次拉起
+#   没生效时不必让用户再等一分钟；adb 命令本身有时限）。
+# - 无连接 + 端口可达 + 用户不在 R1 = 静默；仅当程序已死才重启并恢复输出。唯一
+#   例外是上面说的程序回退：接收端恢复后把 Console/Multimedia 切回 R1。
+# - 无连接 + 端口可达 + 用户在 R1 + 程序已死（或只剩 watcher 残骸）：重启程序，
+#   启动后仍无会话再切换一次输出。
+# - 无连接 + 端口可达 + 用户在 R1 + 程序存活：多半卡在 "connecting"，先切换一次输出
+#   （约 2 秒见效），8 秒内没恢复就重启，重启后 8 秒仍无会话再切换一次，然后按
+#   60 秒冷却重试。
 #
 # 可移植性：自动探测 Stream To Speaker 的安装路径（默认位置与 D:\ 均会尝试）；
 # R1 地址与 RTSP 端口从日志解析；Stream 虚拟扬声器端点 GUID 按名称自动探测。
@@ -59,22 +87,26 @@ $exeCandidates = @('D:\Stream To Speaker\stream-to-speaker.exe',
          'C:\Program Files\Stream To Speaker\stream-to-speaker.exe')
 # 按你的设备改扬声器名称。
 $playerArgs = @('--startup','--player','Airplay-r1','--no-discovery','--no-sendspin')
-# 仅作回退：R1 地址与 RAOP 端口通常从程序日志解析。把 192.0.2.20 换成你的 R1 地址。
+# 仅作回退：R1 地址与 RAOP 端口通常从程序日志解析；部署到你的机器时改成你的 R1 地址。
 $defaultR1Ip = '192.0.2.20'
 $defaultRaopPort = 52244
 $intervalSeconds = 6
-$requiredFails = 1
 $stuckChecksBeforeAction = 2
-$recoverCooldownSeconds = 60
-$wakeCooldownSeconds = 20
+$recoverCooldownSeconds = 20
+$wakeCooldownSeconds = 10
 $restartCooldownSeconds = 60
-$maxWakeAttempts = 2
+# 切换输出或重启程序之后，等这么久仍无会话就判定该动作无效（循环间隔 6 秒，
+# 实际在动作后 6~8 秒判定）。
+$judgeSeconds = 6
+# 程序回退发生后超过这么久就不再切回 R1（期间用户可能已经自己换过设备）。
+$fallbackExpireSeconds = 600
+$endpointCheckSeconds = 60
 $logFile = Join-Path $env:LOCALAPPDATA 'StreamToSpeaker\watchdog.log'
 $appLogPath = Join-Path $env:LOCALAPPDATA 'StreamToSpeaker\stream-to-speaker.log'
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $audioSetter = Join-Path $scriptDir 'set-default-audio.py'
-# Stream To Speaker 安装的虚拟扬声器名称，启动时按名称探测其 GUID；
-# 若你的端点名称不同，可直接填 $streamEndpointGuid。
+# Stream To Speaker 安装的虚拟扬声器名称，按名称探测其 GUID。
+# 若你的端点名称不同，改 $streamEndpointName。
 $streamEndpointName = 'Stream To Speaker'
 $streamEndpointGuid = ''
 # mediacenter 入口：AirPlayService 未导出（shell 直接 startservice 会报
@@ -82,11 +114,24 @@ $streamEndpointGuid = ''
 # 绑定 AirPlay/DLNA/daemon 全部服务。
 $receiverActivity = 'com.droidlogic.mediacenter/.MediaCenterActivity'
 
+# 日志文件正被别的程序读取时（例如某个脚本在 tail 它）Add-Content 会写入失败。
+# 实测 2026-12-05：Python 以文本模式每 0.3 秒读一次，12 次写入全部失败，而那正是
+# 最需要日志的时候。写不进去的行先留在内存里，下次调用时连同新行一起补写，时间戳
+# 仍是事件发生时的。
+$script:logQueue = New-Object System.Collections.ArrayList
 function Watchdog-Log([string]$text) {
-    try {
-        $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $text
-        Add-Content -LiteralPath $logFile -Value $line -ErrorAction SilentlyContinue
-    } catch {}
+    $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $text
+    [void]$script:logQueue.Add($line)
+    for ($i = 0; $i -lt 2; $i++) {
+        try {
+            Add-Content -LiteralPath $logFile -Value $script:logQueue -ErrorAction Stop
+            $script:logQueue.Clear()
+            return
+        } catch {
+            Start-Sleep -Milliseconds 50
+        }
+    }
+    if ($script:logQueue.Count -gt 200) { $script:logQueue.RemoveAt(0) }
 }
 
 function Resolve-Tool([string[]]$names, [string[]]$fallbacks) {
@@ -117,20 +162,24 @@ $pythonExe = Resolve-Tool @('python.exe','python','py.exe') @(
 if ($adbExe) { Watchdog-Log ("adb: {0}" -f $adbExe) } else { Watchdog-Log 'adb NOT found - R1 receiver recovery disabled' }
 if ($pythonExe) { Watchdog-Log ("python: {0}" -f $pythonExe) } else { Watchdog-Log 'python NOT found - watchdog will stay silent (cannot read output safely)' }
 
-# 启动时按名称探测一次 Stream 端点 GUID（不硬编码）。
-if ($pythonExe -and (Test-Path -LiteralPath $audioSetter)) {
+# 按名称探测 Stream 端点 GUID（不硬编码）。探测失败时保留原有值。
+function Resolve-StreamEndpoint {
+    if (-not $pythonExe -or -not (Test-Path -LiteralPath $audioSetter)) { return $false }
     try {
         $found = & $pythonExe $audioSetter ("--find={0}" -f $streamEndpointName) 2>&1
-        if ($found) {
-            $candidate = ($found | Select-Object -Last 1).ToString().Trim().Trim('{}').ToLower()
-            if ($candidate) { $streamEndpointGuid = $candidate }
+        $candidate = ($found | Select-Object -Last 1)
+        if ($candidate) {
+            $candidate = $candidate.ToString().Trim().Trim('{}').ToLower()
+            if ($candidate) { $script:streamEndpointGuid = $candidate; return $true }
         }
     } catch {}
+    return $false
 }
-if ($streamEndpointGuid) {
+
+if (Resolve-StreamEndpoint) {
     Watchdog-Log ("stream endpoint: {0}" -f $streamEndpointGuid)
 } else {
-    Watchdog-Log ("could not detect the '{0}' endpoint - watchdog will stay silent" -f $streamEndpointName)
+    Watchdog-Log ("could not detect the '{0}' endpoint - will retry every {1}s and stay silent until then" -f $streamEndpointName, $endpointCheckSeconds)
 }
 
 # 当前各 role 的默认端点，直接读 Windows。返回 role->guid 映射；
@@ -183,18 +232,75 @@ function Test-TcpPort([string]$ip, [int]$port, [int]$timeoutMs = 1500) {
     } catch { return $false }
 }
 
+# adb 命令限时执行并返回输出。R1 断电时 adb connect 会阻塞约 21 秒，会拖住整个循环。
+# 参数里不能含空格（这里只有 IP:端口 和组件名，均无空格）。
+function Invoke-Adb([string[]]$arguments, [int]$timeoutMs = 10000) {
+    try {
+        $info = New-Object System.Diagnostics.ProcessStartInfo
+        $info.FileName = $adbExe
+        $info.Arguments = ($arguments -join ' ')
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $process = [System.Diagnostics.Process]::Start($info)
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit($timeoutMs)) {
+            try { $process.Kill() } catch {}
+            return 'timed out'
+        }
+        return ($stdout.Result + ' ' + $stderr.Result).Trim()
+    } catch {
+        return 'failed: ' + $_.Exception.Message
+    }
+}
+
+# 程序把声音从 R1 挪到别的设备的最近一条记录，返回 @{ Stamp = 时间; Device = 设备;
+# Comms = 是否连 Communications 一起挪了 }，没有则返回 $null。
+# 依据（2026-12-05 核对全部 51 条记录）：程序只记录它自己改默认输出的动作；用户自己
+# 切走时，这行之前 0.1 秒内必有一行「giving the sound back」，这种情况不算。
+function Get-AppFallback {
+    if (-not $streamEndpointGuid -or -not (Test-Path -LiteralPath $appLogPath)) { return $null }
+    try {
+        $giveBackAt = $null
+        $found = $null
+        $invariant = [Globalization.CultureInfo]::InvariantCulture
+        $styles = [Globalization.DateTimeStyles]::AssumeUniversal
+        foreach ($line in (Get-Content -LiteralPath $appLogPath -Tail 200 -Encoding UTF8)) {
+            if ($line.Length -lt 24) { continue }
+            $at = [datetime]::MinValue
+            if (-not [datetime]::TryParseExact($line.Substring(1, 23),
+                    'yyyy-MM-ddTHH:mm:ss.fff', $invariant, $styles, [ref]$at)) { continue }
+            if ($line -match "Windows' output is now \{[0-9a-f.]+\}\.\{([0-9a-f-]{36})\} for \[([^\]]*)\]") {
+                $target = $matches[1].ToLower()
+                $roleList = $matches[2]
+                if ($roleList -eq 'Communications') {
+                    if ($found -and $target -eq $found.Device -and ($at - $found.Stamp).TotalSeconds -le 1) {
+                        $found.Comms = $true
+                    }
+                }
+                elseif ($target -ne $streamEndpointGuid -and $roleList -match 'Console' -and
+                    $roleList -match 'Multimedia' -and
+                    -not ($giveBackAt -and ($at - $giveBackAt).TotalSeconds -le 1)) {
+                    $found = @{ Stamp = $at; Device = $target; Comms = $false }
+                }
+            }
+            elseif ($line -match 'giving the sound back') { $giveBackAt = $at }
+        }
+        return $found
+    } catch { return $null }
+}
+
 # 通过无线 ADB 重新拉起 R1 接收端。
 function Restore-R1Receiver([string]$ip) {
     if (-not $adbExe) { Watchdog-Log 'cannot recover R1 receiver: adb missing'; return $false }
-    try {
-        & $adbExe connect ("{0}:5555" -f $ip) 2>&1 | Out-Null
-        $out = & $adbExe -s ("{0}:5555" -f $ip) shell am start -n $receiverActivity 2>&1
-        Watchdog-Log ("R1 receiver recovery issued via adb: {0}" -f (($out -join ' ') -replace '\s+',' ').Trim())
-        return $true
-    } catch {
-        Watchdog-Log ("R1 receiver recovery failed: " + $_.Exception.Message)
-        return $false
-    }
+    $target = '{0}:5555' -f $ip
+    $connect = Invoke-Adb @('connect', $target)
+    $start = Invoke-Adb @('-s', $target, 'shell', 'am', 'start', '-n', $receiverActivity) 15000
+    Watchdog-Log ("R1 receiver recovery issued via adb: connect: {0} | start: {1}" -f
+        ($connect -replace '\s+', ' '), ($start -replace '\s+', ' '))
+    return $true
 }
 
 # 把承载播放音频的 role 恢复为用户原先的设备。用于「用户在别的设备上时重启
@@ -214,8 +320,9 @@ function Restore-Output($roles) {
     }
 }
 
-# 把默认输出切离再切回，用于唤醒 Stream To Speaker（见背景第 3 条）。
-# 只在用户本来就在 R1 时调用，因此不可能抢走耳机。
+# 把默认输出的 Console/Multimedia 切离再切回，用于唤醒 Stream To Speaker（见背景第 3 条）。
+# 只在用户本来就在 R1 时调用，因此不可能抢走耳机；Communications 角色不动（由
+# set-default-audio.py 的 --wake 保证）。
 function Wake-App {
     if (-not $pythonExe -or -not (Test-Path -LiteralPath $audioSetter)) { return $false }
     try {
@@ -228,6 +335,51 @@ function Wake-App {
     }
 }
 
+# 「程序活着、输出在 R1、接收端可达、却无会话」时的下一步动作，每轮调用一次。
+# $phase 是上一步做过的动作：'' 还没动手，'woke' 刚切换过输出，'restarted' 刚重启
+# 过程序，'woke-again' 重启后又切换过一次，'waiting' 本轮的办法用尽了，等冷却后
+# 从头再来。每个动作之后都要再等一个循环才能判断它有没有生效。
+function Step-StuckSession($procs) {
+    $script:noSessionChecks++
+    # 连续两轮无会话才动手，给程序自己重连（通常 2 秒）留出时间。
+    if ($script:noSessionChecks -lt $stuckChecksBeforeAction) { return }
+    $phaseAge = ((Get-Date) - $phaseAt).TotalSeconds
+    if ($phase -eq 'woke' -or $phase -eq 'woke-again') {
+        if ($phaseAge -lt $judgeSeconds) { return }
+        $script:phase = 'waiting'
+        if ($phase -eq 'woke-again') {
+            Watchdog-Log ("still no session after a restart and a toggle - retrying in {0}s" -f $restartCooldownSeconds)
+        }
+        elseif (((Get-Date) - $lastRestart).TotalSeconds -lt $restartCooldownSeconds) {
+            Watchdog-Log 'the toggle did not bring the session back - restart on cooldown'
+        }
+        else {
+            Watchdog-Log 'the toggle did not bring the session back - restarting app'
+            Restart-App $procs 'no session after the output toggle'
+            $script:phase = 'restarted'
+            $script:phaseAt = Get-Date
+            $script:lastRestart = Get-Date
+            $script:noSessionChecks = 1
+        }
+        return
+    }
+    if ($phase -eq 'restarted' -and $phaseAge -lt $judgeSeconds) { return }
+    if ($phase -eq 'waiting' -and
+        ((Get-Date) - $lastRestart).TotalSeconds -lt $restartCooldownSeconds) { return }
+    if (((Get-Date) - $lastWake).TotalSeconds -lt $wakeCooldownSeconds) { return }
+    if ($phase -eq 'restarted') {
+        Watchdog-Log 'no session after the restart - toggling the output'
+        $script:phase = 'woke-again'
+    }
+    else {
+        Watchdog-Log 'no session while user is on R1 - toggling the output'
+        $script:phase = 'woke'
+    }
+    Wake-App | Out-Null
+    $script:phaseAt = Get-Date
+    $script:lastWake = Get-Date
+}
+
 function Restart-App([array]$procs, [string]$why) {
     Watchdog-Log ("restarting stream-to-speaker ({0}, procs={1})" -f $why, $procs.Count)
     foreach ($p in $procs) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
@@ -235,15 +387,23 @@ function Restart-App([array]$procs, [string]$why) {
     Start-Process -FilePath $exe -ArgumentList $playerArgs
 }
 
-Watchdog-Log 'watchdog started (v4: never steals the output the user selected)'
+Watchdog-Log 'watchdog started (v6: never steals the output the user selected)'
 $loop = 0
 $r1Down = $false
-$stuckCount = 0
-$wakeAttempts = 0
+$noSessionChecks = 0
+# $phase：「程序活着、输出在 R1、却无会话」时上一步做过的动作，用来决定下一步。
+$phase = ''
+$phaseAt = [datetime]::MinValue
+$fallback = $null
+$lastFallbackSeen = Get-Date
+# $userWantsR1：看门狗见过用户在 R1 上（会话正常，或读到输出在 R1）。只有它为真，
+# 回退之后才会把声音拉回 R1——用户本来就在耳机上时一律不动。
+$userWantsR1 = $false
 $warnedUnknown = $false
 $lastRecoverAttempt = [datetime]::MinValue
 $lastWake = [datetime]::MinValue
 $lastRestart = [datetime]::MinValue
+$lastEndpointCheck = [datetime]::MinValue
 
 while ($true) {
     try {
@@ -258,13 +418,28 @@ while ($true) {
                 Where-Object { $_.CommandLine -notmatch '--watch' })
         }
 
+        # 程序是否刚刚因连接失败把声音回退到了别的设备。只认看门狗启动之后的新记录，
+        # 否则重启看门狗时会把几小时前的回退当成现状。
+        $evidence = Get-AppFallback
+        if ($evidence -and $evidence.Stamp -gt $lastFallbackSeen) {
+            $lastFallbackSeen = $evidence.Stamp
+            $fallback = @{ Device = $evidence.Device; At = Get-Date; Comms = $evidence.Comms }
+            Watchdog-Log ("the app moved the output away from R1 to {0}{1}" -f $evidence.Device, $(if ($evidence.Comms) { ' (Communications too)' } else { '' }))
+        }
+
         if ($conn) {
             if ($r1Down) { Watchdog-Log 'R1 receiver reachable again and session restored'; $r1Down = $false }
-            if ($stuckCount -ne 0 -or $wakeAttempts -ne 0) {
-                Watchdog-Log ("session healthy (loop {0})" -f $loop)
-                $stuckCount = 0
-                $wakeAttempts = 0
+            # 会话正常说明程序正把声音送到 R1，即用户在 R1 上。
+            $userWantsR1 = $true
+            if ($fallback) {
+                Watchdog-Log 'session is up - no need to put the output back'
+                $fallback = $null
             }
+            if ($phase -ne '') {
+                Watchdog-Log ("session healthy (loop {0})" -f $loop)
+                $phase = ''
+            }
+            $noSessionChecks = 0
             continue
         }
 
@@ -281,13 +456,27 @@ while ($true) {
                 Restore-R1Receiver $ep.Ip | Out-Null
                 $lastRecoverAttempt = Get-Date
             }
-            $stuckCount = 0
+            $phase = ''
+            $noSessionChecks = 0
             continue
         }
         if ($r1Down) { $r1Down = $false }
 
         # 以下动作都可能改变用户听到的设备，因此必须先确切知道用户当前把音频
-        # 路由到哪里。
+        # 路由到哪里。Stream 端点 GUID 定期重新探测（驱动重装后会变）。
+        if (((Get-Date) - $lastEndpointCheck).TotalSeconds -ge $endpointCheckSeconds) {
+            $lastEndpointCheck = Get-Date
+            $previousGuid = $streamEndpointGuid
+            if (Resolve-StreamEndpoint) {
+                if ($previousGuid -and $previousGuid -ne $streamEndpointGuid) {
+                    Watchdog-Log ("stream endpoint changed: {0} -> {1}" -f $previousGuid, $streamEndpointGuid)
+                }
+            }
+            elseif (-not $streamEndpointGuid) {
+                Watchdog-Log ("could not detect the '{0}' endpoint - staying silent" -f $streamEndpointName)
+            }
+        }
+        if (-not $streamEndpointGuid) { continue }
         $roles = Get-OutputRoles
         if (-not $roles.ContainsKey(0) -or -not $roles.ContainsKey(1)) {
             if (-not $warnedUnknown) {
@@ -302,51 +491,69 @@ while ($true) {
         if (-not $userOnR1) {
             # 用户在耳机或别的设备上：不 wake、不动输出。只有程序已死才重启，
             # 并在重启后把输出恢复回去。
-            $stuckCount = 0
-            $wakeAttempts = 0
+            $phase = ''
+            $noSessionChecks = 0
+            if ($fallback) {
+                # 程序把声音挪走了。只有输出还停在它挪到的那台设备上才切回 R1；用户之后
+                # 又换过设备、或挪走太久以前，都当作用户已有自己的安排。
+                if (($roles[0] -ne $fallback.Device) -or ($roles[1] -ne $fallback.Device)) {
+                    Watchdog-Log ("output has moved on to another device (console={0}, multimedia={1}) - leaving it alone" -f $roles[0], $roles[1])
+                    $fallback = $null
+                }
+                elseif (((Get-Date) - $fallback.At).TotalSeconds -ge $fallbackExpireSeconds) {
+                    Watchdog-Log 'the app moved the output away too long ago - leaving it alone'
+                    $fallback = $null
+                }
+                elseif (-not $userWantsR1) {
+                    # 典型场景：用户在耳机上时程序被重启，启动时它把声音交还给耳机。
+                    Watchdog-Log 'the app moved the output, but the user was not on R1 before - leaving it alone'
+                    $fallback = $null
+                }
+                elseif ($mainProcs.Count -gt 0) {
+                    # 输出离开 R1 后程序不再自己发起握手，必须由这里切回去。
+                    $roleArgs = @()
+                    if (-not $fallback.Comms) { $roleArgs = @('--roles=0,1') }
+                    $out = & $pythonExe $audioSetter $streamEndpointGuid @roleArgs 2>&1
+                    Watchdog-Log ("receiver is back - putting the output back on R1 (the app had moved it to {0}): {1}" -f
+                        $fallback.Device, (($out -join ' ') -replace '\s+', ' ').Trim())
+                    $fallback = $null
+                }
+            }
+            if (-not $fallback) { $userWantsR1 = $false }
             if ($mainProcs.Count -eq 0 -and
                 ((Get-Date) - $lastRestart).TotalSeconds -ge $restartCooldownSeconds) {
                 Watchdog-Log ("user is not on R1 (console={0}, multimedia={1}); restarting dead app and restoring output" -f $roles[0], $roles[1])
                 Restart-App $procs 'app dead while user is on another device'
-                Start-Sleep -Seconds 8
-                Restore-Output $roles
                 $lastRestart = Get-Date
+                # 等到程序真正把输出接管过去再恢复：恢复得太早没有意义，固定等 8 秒
+                # 则让用户多听 8 秒错的设备（程序通常约 2 秒完成接管）。
+                for ($i = 0; $i -lt 10; $i++) {
+                    Start-Sleep -Seconds 1
+                    $taken = Get-OutputRoles
+                    if ($taken.ContainsKey(0) -and $taken[0] -eq $streamEndpointGuid) { break }
+                }
+                # 回退未处理时不恢复：重启后的程序会把输出指向 R1 并自己连上，那正是
+                # 想要的结果。
+                if (-not $fallback) { Restore-Output $roles }
             }
             continue
         }
+        if ($fallback) { $fallback = $null }
 
         # 用户在 R1：这里自愈是安全的。
+        $userWantsR1 = $true
         if ($mainProcs.Count -eq 0) {
-            $stuckCount++
-            if ($stuckCount -ge $requiredFails) {
+            if (((Get-Date) - $lastRestart).TotalSeconds -ge $restartCooldownSeconds) {
                 Restart-App $procs 'app not running'
-                $stuckCount = 0
-                $wakeAttempts = 0
-                $lastWake = Get-Date
+                $phase = 'restarted'
+                $phaseAt = Get-Date
                 $lastRestart = Get-Date
-                Start-Sleep -Seconds 8
-                continue
+                # 重启后通常能自己连上；下一轮仍无会话就切换一次输出。
+                $noSessionChecks = 1
             }
         }
         else {
-            # 程序存活、输出在 R1、接收端可达，却无会话：多半卡在 "connecting"。
-            $stuckCount++
-            if ($stuckCount -ge $stuckChecksBeforeAction -and
-                ((Get-Date) - $lastWake).TotalSeconds -ge $wakeCooldownSeconds) {
-                if ($wakeAttempts -lt $maxWakeAttempts) {
-                    Watchdog-Log ("no session while user is on R1 - waking app (attempt {0}/{1})" -f ($wakeAttempts + 1), $maxWakeAttempts)
-                    Wake-App | Out-Null
-                    $wakeAttempts++
-                }
-                else {
-                    Watchdog-Log 'wake attempts exhausted - restarting app'
-                    Restart-App $procs 'wake attempts exhausted'
-                    $wakeAttempts = 0
-                    $lastRestart = Get-Date
-                }
-                $lastWake = Get-Date
-                $stuckCount = 0
-            }
+            Step-StuckSession $procs
         }
     } catch {
         Watchdog-Log ("loop error: " + $_.Exception.Message)

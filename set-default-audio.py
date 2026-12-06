@@ -16,7 +16,7 @@ Usage:
     python set-default-audio.py --get-all       # print "role guid" for Console/Multimedia/Communications
     python set-default-audio.py --find=<text>   # print the GUID of a matching ACTIVE endpoint
     python set-default-audio.py --alt           # print another ACTIVE endpoint (for --wake)
-    python set-default-audio.py --wake          # toggle output away and back to wake Stream
+    python set-default-audio.py --wake          # toggle Console/Multimedia away and back to wake Stream
 
 Endpoint GUIDs appear in stream-to-speaker.log as:
     Windows' output is now {0.0.0.00000000}.{<guid>} for [Console, Multimedia]
@@ -58,7 +58,13 @@ DEFAULT_ENDPOINT_NAME = "Stream To Speaker"
 R1_ENDPOINT_GUID = os.environ.get("R1_ENDPOINT_GUID", "").strip()
 
 ROLES = {0: "Console", 1: "Multimedia", 2: "Communications"}
+# Stream To Speaker watches Console and Multimedia for output changes. The
+# Communications role is left alone: a user may route game chat to a headset
+# while music goes to R1.
+PLAYBACK_ROLES = (E_CONSOLE, E_MULTIMEDIA)
 STATE_NAMES = {1: "ACTIVE", 2: "DISABLED", 4: "NOTPRESENT", 8: "UNPLUGGED"}
+# DeviceState carries undocumented high bits (0x10000001 has been seen on a
+# working endpoint); only the low nibble is the documented state.
 
 ole32 = ctypes.windll.ole32
 
@@ -175,7 +181,7 @@ def list_endpoints():
                         pass
             except OSError:
                 pass
-            out.append((guid, name, desc, state))
+            out.append((guid, name, desc, state & 0xF))
     return out
 
 
@@ -229,9 +235,9 @@ def wake(target_guid, alt_guid=None, delay=2.0):
     if not alt_guid:
         print("no alternate ACTIVE endpoint available - cannot wake")
         return 2
-    set_default_endpoint(alt_guid)
+    set_default_endpoint(alt_guid, PLAYBACK_ROLES)
     time.sleep(delay)
-    set_default_endpoint(target_guid)
+    set_default_endpoint(target_guid, PLAYBACK_ROLES)
     print(f"woke via {alt_guid} -> {target_guid}")
     return 0
 
